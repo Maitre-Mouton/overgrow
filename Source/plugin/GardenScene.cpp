@@ -224,8 +224,21 @@ void GardenScene::advance (float dt, const Inputs& next)
         lastGrains = in.grainCount;
         lastMoves = in.whistleMoves;
         lastOnsets = in.onsets;
+        for (int p = 0; p < 3; ++p)
+            lastAiMade[p] = in.aiMade[p];
         primed = true;
     }
+
+    for (int p = 0; p < 3; ++p)
+    {
+        if (in.aiMade[p] != lastAiMade[p])
+        {
+            robotT = 0.0f; // a new Stable Audio sound: the robot builds a creature
+            robotPool = p;
+            lastAiMade[p] = in.aiMade[p];
+        }
+    }
+    robotT = juce::jmin (99.0f, robotT + dt);
 
     if (in.calls != lastCalls)
     {
@@ -619,6 +632,7 @@ void GardenScene::paint (juce::Graphics& g)
             // Fuck It Up: the moving things boil every frame or two (they are redrawn each frame anyway).
             const doodle::ScopedWobbleBoost boost (1.0f + 2.0f * mischief, mischief > 0.0f ? static_cast<int> (time * (8.0f + 12.0f * mischief)) * 7 : 0);
             drawMovers (g);
+            drawRobot (g);
             if (flash > 0.002f && boltVisible)
                 drawBolt (g);
         }
@@ -1389,5 +1403,118 @@ void GardenScene::drawMovers (juce::Graphics& g)
         g.fillPath (star);
         g.setColour (palette::sky.darker (0.3f).withAlpha (1.0f - k));
         g.strokePath (star, juce::PathStrokeType (1.0f));
+    }
+}
+
+//==============================================================================
+void GardenScene::drawRobot (juce::Graphics& g)
+{
+    // Stable Audio's little robot, bottom right. Each new AI sound: it hammers away (sparkles,
+    // antenna blinking), a creature pops out of its workbench (a bird for a call, a rain cloud
+    // for a texture, a flower for a hit), says what it made, and the creature floats off.
+    using namespace doodle;
+    const bool fresh = robotT < 3.6f;
+    if (! in.aiOn && ! fresh)
+        return;
+
+    const auto a = sceneArea();
+    const float w = a.getWidth(), h = a.getHeight();
+    const bool busy = robotT < 1.2f;
+    const float x = w - 40.0f;
+    const float y = h - 10.0f - (busy ? std::abs (std::sin (robotT * 14.0f)) * 3.0f : 0.0f);
+
+    // Legs, body with a dial, head, antenna.
+    g.setColour (palette::ink);
+    g.drawLine (x - 6.0f, y - 12.0f, x - 7.0f, y, 2.0f);
+    g.drawLine (x + 6.0f, y - 12.0f, x + 7.0f, y, 2.0f);
+    juce::Path body;
+    body.addRoundedRectangle (x - 13.0f, y - 35.0f, 26.0f, 24.0f, 6.0f);
+    scribble (g, body, palette::mint, 0.6f, 41 + boil, 1.8f, palette::ink, false);
+    g.setColour (palette::coral);
+    g.fillEllipse (x - 4.0f, y - 27.5f, 8.0f, 8.0f);
+    juce::Path head;
+    head.addRoundedRectangle (x - 11.0f, y - 53.0f, 22.0f, 17.0f, 5.0f);
+    scribble (g, head, palette::cloud, 0.6f, 43 + boil, 1.8f, palette::ink, false);
+    g.setColour (palette::ink);
+    if (fresh && ! busy)
+    {
+        // Happy eyes once it has made something.
+        juce::Path eyes;
+        eyes.addCentredArc (x - 4.5f, y - 44.0f, 2.5f, 2.5f, 0.0f, -1.3f, 1.3f, true);
+        eyes.addCentredArc (x + 4.5f, y - 44.0f, 2.5f, 2.5f, 0.0f, -1.3f, 1.3f, true);
+        g.strokePath (eyes, juce::PathStrokeType (1.6f));
+    }
+    else
+    {
+        const bool blink = std::fmod (time, 3.7f) < 0.12f;
+        g.fillEllipse (x - 6.0f, y - 46.0f, 3.2f, blink ? 0.8f : 3.2f);
+        g.fillEllipse (x + 3.0f, y - 46.0f, 3.2f, blink ? 0.8f : 3.2f);
+    }
+    g.drawLine (x, y - 53.0f, x, y - 60.0f, 1.6f);
+    const float glow = busy ? 0.5f + 0.5f * std::sin (robotT * 25.0f) : 0.15f;
+    g.setColour (palette::butter.interpolatedWith (palette::coral, glow));
+    g.fillEllipse (x - 3.5f, y - 66.0f, 7.0f, 7.0f);
+    g.setColour (palette::ink);
+    g.drawEllipse (x - 3.5f, y - 66.0f, 7.0f, 7.0f, 1.2f);
+
+    // Arms: the left one holds the bench, the right one hammers while busy.
+    const juce::Point<float> bench { x - 32.0f, y - 14.0f };
+    g.drawLine (x - 13.0f, y - 26.0f, bench.x + 9.0f, bench.y - 2.0f, 1.8f);
+    const float swing = busy ? std::sin (robotT * 18.0f) * 0.9f : 0.4f;
+    const juce::Point<float> fist { x + 13.0f + 10.0f * std::cos (-0.6f - swing), y - 26.0f + 10.0f * std::sin (-0.6f - swing) };
+    g.drawLine (x + 13.0f, y - 26.0f, fist.x, fist.y, 1.8f);
+
+    // The workbench: a little crate.
+    juce::Path crate;
+    crate.addRectangle (bench.x - 9.0f, bench.y - 2.0f, 18.0f, 14.0f);
+    scribble (g, crate, palette::bark, 0.5f, 47 + boil, 1.6f, palette::ink, false);
+
+    if (busy)
+    {
+        for (int i = 0; i < 5; ++i)
+        {
+            const float ang = robotT * 6.0f + static_cast<float> (i) * 1.26f;
+            const float r = 8.0f + 6.0f * std::sin (robotT * 9.0f + static_cast<float> (i));
+            g.setColour ((i % 2 == 0 ? palette::butter : palette::pink).withAlpha (0.9f));
+            g.fillEllipse (bench.x + r * std::cos (ang) - 2.0f, bench.y - 10.0f + r * std::sin (ang) - 2.0f, 4.0f, 4.0f);
+        }
+    }
+
+    // The creature: pops out of the crate, says hello, floats off up and to the left.
+    if (robotT > 0.9f && robotT < 3.6f)
+    {
+        const float t = robotT - 0.9f;
+        const float pop = juce::jmin (1.0f, t / 0.25f);
+        const float grow = pop < 1.0f ? pop * (1.25f - 0.25f * pop) : 1.0f;
+        const float drift = juce::jmax (0.0f, t - 1.1f);
+        const juce::Point<float> at { bench.x - drift * 40.0f, bench.y - 16.0f - drift * 55.0f };
+        const float s = grow * (1.0f - juce::jmin (1.0f, drift / 1.6f) * 0.5f);
+        if (robotPool == 2)
+        {
+            bird (g, at, 13.0f * s, std::sin (time * 18.0f), drift <= 0.0f, palette::sky, true, drift <= 0.0f);
+        }
+        else if (robotPool == 1)
+        {
+            puffy (g, cloud ({ at.x - 14.0f * s, at.y - 8.0f * s, 28.0f * s, 16.0f * s }, 13), juce::Colour (0xffc9d3e3), 0.8f, 13 + boil, 1.5f);
+            g.setColour (palette::waterDeep);
+            for (int i = 0; i < 3; ++i)
+            {
+                const float dx = (static_cast<float> (i) - 1.0f) * 7.0f * s;
+                const float dy = std::fmod (time * 30.0f + static_cast<float> (i) * 4.0f, 10.0f);
+                g.drawLine (at.x + dx, at.y + 8.0f * s + dy, at.x + dx - 1.0f, at.y + 12.0f * s + dy, 1.4f);
+            }
+        }
+        else
+        {
+            flower (g, at, 8.0f * s, palette::pink, 17, 1.0f);
+        }
+
+        if (t < 1.8f)
+        {
+            const char* says = robotPool == 2 ? "new bird!" : robotPool == 1 ? "new rain!" : "new sound!";
+            g.setFont (doodle::hand (13.0f, true));
+            g.setColour (palette::ink);
+            g.drawText (says, juce::Rectangle<float> (x - 70.0f, y - 92.0f, 90.0f, 18.0f), juce::Justification::centredRight, false);
+        }
     }
 }

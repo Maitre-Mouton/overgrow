@@ -1011,6 +1011,9 @@ void OvergrowAudioProcessorEditor::timerCallback()
     in.chaosActivity = t.chaosActivity.load (relaxed);
     in.chaosEvents = t.chaosEvents.load (relaxed);
     in.chaosEvent = t.chaosEvent.load (relaxed);
+    in.aiOn = param (kAiSounds) > 0.5f;
+    for (int p = 0; p < 3; ++p)
+        in.aiMade[p] = t.budgetedReceived[p].load (relaxed);
     garden.advance (dt, in);
 
     // "Fuck It Up": how bad it is, and the storm cloud's lines boil while it is up.

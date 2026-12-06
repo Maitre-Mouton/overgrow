@@ -50,6 +50,8 @@ public:
         float chaos = 0.0f;          // the "Fuck It Up" knob, 0..1
         float chaosActivity = 0.0f;  // how much mischief the engine is up to right now, 0..1 (glows on each glitch)
         uint32_t chaosEvents = 0;    // glitches so far
+        bool aiOn = false;           // AI sounds switched on: the little robot is in the garden
+        uint32_t aiMade[3] {};       // generated sounds received so far, per pool (one-shots, beds, calls)
         int chaosEvent = 0;          // the last one (overgrow::ChaosModulator::Event)
     };
 
@@ -93,6 +95,10 @@ private:
     void renderLand (int variant);
     void renderBackdrop (float scale);
     void drawScenery (juce::Graphics&); // sky, land, mist, grass, flowers, vines: redrawn with each "boil" (~8x a second)
+    void drawRobot (juce::Graphics&);   // Stable Audio's robot: builds a creature for each new AI sound
+    uint32_t lastAiMade[3] {};
+    float robotT = 99.0f;   // seconds since the last new AI sound
+    int robotPool = 0;
     void drawMovers (juce::Graphics&);  // rain, ripples, birds, notes, bubbles, fireflies, bees, wind: every frame
     void drawMischief (juce::Graphics&, juce::Rectangle<float> area); // Fuck It Up: colour wash and sag (in the backdrop)
     void drawBolt (juce::Graphics&);    // Fuck It Up: lightning from the storm cloud
