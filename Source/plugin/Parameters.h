@@ -18,7 +18,7 @@ inline constexpr const char* kTune = "tune";
 inline constexpr const char* kWhistles = "whistles";
 inline constexpr const char* kWear = "wear";
 inline constexpr const char* kSpace = "space";          // shown as "Reverb"
-inline constexpr const char* kGuitarSpace = "guitarSpace"; // shown as "Guitar Reverb"
+inline constexpr const char* kGuitarSpace = "guitarSpace"; // shown as "Input Reverb" (the ID stays)
 inline constexpr const char* kTextureLevel = "textureLevel";
 inline constexpr const char* kSensitivity = "sens";     // 0..1, right = reacts to softer playing
 inline constexpr const char* kAttack = "attack";
@@ -31,6 +31,7 @@ inline constexpr const char* kEqLow = "eqLow";
 inline constexpr const char* kEqMid = "eqMid";
 inline constexpr const char* kEqHigh = "eqHigh";
 inline constexpr const char* kAiSounds = "aiSounds";       // fresh sounds from the local Stable Audio generator
+inline constexpr const char* kChaos = "chaos";             // shown as "Fuck It Up": random mischief on the knobs above
 
 /** Body choices, in the order of the parameter's index. */
 inline const juce::StringArray& bodyNames()
@@ -94,6 +95,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
     layout.add (amount (kOvergrow, 1, "Overgrow", 0.5f));
+    layout.add (amount (kChaos, 8, "Fuck It Up", 0.0f));
 
     // Layers
     layout.add (amount (kBloom, 2, "Pad", 0.7f));
@@ -108,11 +110,11 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { kBody, 5 }, "Body", bodyNames(), 0));
     layout.add (amount (kWear, 4, "Wear", 0.25f));
     layout.add (amount (kSpace, 2, "Reverb", 0.5f));
-    layout.add (amount (kGuitarSpace, 1, "Guitar Reverb", 0.1f));
+    layout.add (amount (kGuitarSpace, 1, "Input Reverb", 0.1f));
     layout.add (std::make_unique<AudioParameterFloat> (
         ParameterID { kTextureLevel, 1 }, "Texture Level", NormalisableRange<float> (-24.0f, 6.0f, 0.1f), 0.0f, suffix ("dB", 1, 1, true)));
 
-    // Nature EQ: shapes all the nature samples together (field recordings and hits), never the guitar.
+    // Nature EQ: shapes all the nature samples together (field recordings and hits), never the input.
     auto dbKnob = [&] (const char* id, const char* name)
     {
         return std::make_unique<AudioParameterFloat> (ParameterID { id, 5 }, name, NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f,
@@ -148,25 +150,26 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 }
 
 //==============================================================================
-/** Factory presets: they set the sound knobs and leave Feel, Texture Level and the sound folder alone. */
+/** Factory presets: they set the sound knobs (and calm "Fuck It Up" down) and leave Feel, Texture Level and the sound folder alone. */
 struct Preset
 {
     const char* name;
     float overgrow, pad, nature, swells, grains, whistles, tune, wear, reverb, guitarReverb, wildlife;
+    float chaos = 0.0f; // "Fuck It Up"
 };
 
 inline const std::vector<Preset>& presets()
 {
     static const std::vector<Preset> list {
-        //  name                overgrow pad   nature swells grains whistl tune  wear  reverb guitar wildlife
-        { "Default",            0.50f, 0.70f, 0.50f, 0.50f, 0.40f, 0.50f, 0.50f, 0.25f, 0.50f, 0.10f, 0.50f },
-        { "Gentle Garden",      0.35f, 0.55f, 0.45f, 0.35f, 0.25f, 0.20f, 0.40f, 0.15f, 0.40f, 0.08f, 0.35f },
-        { "Overgrown",          0.80f, 0.80f, 0.65f, 0.70f, 0.60f, 0.55f, 0.60f, 0.30f, 0.60f, 0.15f, 0.70f },
-        { "Nature Walk",        0.60f, 0.35f, 0.85f, 0.30f, 0.20f, 0.00f, 0.35f, 0.15f, 0.45f, 0.05f, 0.80f },
-        { "Whistling Forest",   0.65f, 0.50f, 0.65f, 0.40f, 0.35f, 0.90f, 0.60f, 0.30f, 0.55f, 0.10f, 0.60f },
-        { "Grain Cloud",        0.60f, 0.45f, 0.40f, 0.50f, 0.85f, 0.30f, 0.40f, 0.35f, 0.55f, 0.10f, 0.30f },
-        { "Lo-fi Tape",         0.60f, 0.65f, 0.50f, 0.50f, 0.50f, 0.30f, 0.50f, 0.75f, 0.50f, 0.10f, 0.40f },
-        { "No Whistles",        0.50f, 0.70f, 0.50f, 0.50f, 0.40f, 0.00f, 0.50f, 0.25f, 0.50f, 0.10f, 0.50f },
+        //  name                overgrow pad   nature swells grains whistl tune  wear  reverb guitar wildlife chaos
+        { "Default",            0.50f, 0.70f, 0.50f, 0.50f, 0.40f, 0.50f, 0.50f, 0.25f, 0.50f, 0.10f, 0.50f, 0.00f },
+        { "Gentle Garden",      0.35f, 0.55f, 0.45f, 0.35f, 0.25f, 0.20f, 0.40f, 0.15f, 0.40f, 0.08f, 0.35f, 0.00f },
+        { "Overgrown",          0.80f, 0.80f, 0.65f, 0.70f, 0.60f, 0.55f, 0.60f, 0.30f, 0.60f, 0.15f, 0.70f, 0.00f },
+        { "Nature Walk",        0.60f, 0.35f, 0.85f, 0.30f, 0.20f, 0.00f, 0.35f, 0.15f, 0.45f, 0.05f, 0.80f, 0.00f },
+        { "Whistling Forest",   0.65f, 0.50f, 0.65f, 0.40f, 0.35f, 0.90f, 0.60f, 0.30f, 0.55f, 0.10f, 0.60f, 0.00f },
+        { "Grain Cloud",        0.60f, 0.45f, 0.40f, 0.50f, 0.85f, 0.30f, 0.40f, 0.35f, 0.55f, 0.10f, 0.30f, 0.00f },
+        { "Lo-fi Tape",         0.60f, 0.65f, 0.50f, 0.50f, 0.50f, 0.30f, 0.50f, 0.75f, 0.50f, 0.10f, 0.40f, 0.00f },
+        { "No Whistles",        0.50f, 0.70f, 0.50f, 0.50f, 0.40f, 0.00f, 0.50f, 0.25f, 0.50f, 0.10f, 0.50f, 0.00f },
     };
     return list;
 }

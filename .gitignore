@@ -10,3 +10,6 @@ Sounds/*/packs/
 
 # Listening renders (regenerate with the render test)
 renders/*.wav
+
+# Python bytecode
+__pycache__/

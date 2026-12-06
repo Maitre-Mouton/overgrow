@@ -32,6 +32,7 @@ OvergrowAudioProcessor::OvergrowAudioProcessor()
     pBloom = apvts.getRawParameterValue (kBloom);
     pNature = apvts.getRawParameterValue (kNature);
     pWildlife = apvts.getRawParameterValue (kWildlife);
+    pChaos = apvts.getRawParameterValue (kChaos);
     pSwell = apvts.getRawParameterValue (kSwell);
     pGrains = apvts.getRawParameterValue (kGrains);
     pTune = apvts.getRawParameterValue (kTune);
@@ -103,6 +104,7 @@ void OvergrowAudioProcessor::prepareToPlay (double sampleRate, int)
     engine.Init (static_cast<float> (sampleRate));
     scratch.setSize (3, kMaxChunk, false, true, false);
     library->setTargetSampleRate (sampleRate);
+    wetGainStep = static_cast<float> (1.0 / (kBypassFadeSec * sampleRate));
 }
 
 void OvergrowAudioProcessor::releaseResources()
@@ -126,6 +128,7 @@ void OvergrowAudioProcessor::updateEngineParams() noexcept
     p.bloomAmount = pBloom->load();
     p.natureAmount = pNature->load();
     p.wildlifeAmount = pWildlife->load();
+    p.chaosAmount = pChaos->load(); // the engine messes with a copy; these knobs never move
     p.swellAmount = pSwell->load();
     p.grainAmount = pGrains->load();
     p.tuneAmount = pTune->load();
@@ -154,13 +157,23 @@ void OvergrowAudioProcessor::updateEngineParams() noexcept
 
 void OvergrowAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
+    render (buffer, false);
+}
+
+void OvergrowAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    render (buffer, true);
+}
+
+void OvergrowAudioProcessor::render (juce::AudioBuffer<float>& buffer, bool bypassed) noexcept
+{
     juce::ScopedNoDenormals noDenormals;
 
     const int numIn = getTotalNumInputChannels();
     const int numOut = getTotalNumOutputChannels();
     const int numFrames = buffer.getNumSamples();
 
-    // Outputs without a matching input: mono guitar goes to both sides.
+    // Outputs without a matching input: a mono input goes to both sides.
     for (int ch = numIn; ch < numOut; ++ch)
     {
         if (numIn > 0)
@@ -168,6 +181,12 @@ void OvergrowAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         else
             buffer.clear (ch, 0, numFrames);
     }
+
+    // Bypassed and already faded out: just the dry signal (the engine rests).
+    if (bypassed && wetGain <= 0.0f)
+        return;
+
+    const float wetTarget = bypassed ? 0.0f : 1.0f;
 
     updateEngineParams();
 
@@ -202,7 +221,24 @@ void OvergrowAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 
         engine.Process (mono, wetL, wetR, n);
 
-        // Add on top of the untouched dry guitar.
+        // Host bypass: glide the wet layer out (or back in) rather than cutting it.
+        if (wetGain < wetTarget || wetGain > wetTarget)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                wetGain = wetTarget > wetGain ? juce::jmin (wetTarget, wetGain + wetGainStep)
+                                              : juce::jmax (wetTarget, wetGain - wetGainStep);
+                wetL[i] *= wetGain;
+                wetR[i] *= wetGain;
+            }
+        }
+        else if (wetGain <= 0.0f)
+        {
+            juce::FloatVectorOperations::clear (wetL, n);
+            juce::FloatVectorOperations::clear (wetR, n);
+        }
+
+        // Add on top of the untouched dry signal.
         if (numOut > 1)
         {
             juce::FloatVectorOperations::add (buffer.getWritePointer (0, start), wetL, n);
@@ -323,7 +359,7 @@ void OvergrowAudioProcessor::applyPreset (int index)
         { kOvergrow, preset.overgrow }, { kBloom, preset.pad },     { kNature, preset.nature },
         { kSwell, preset.swells },      { kGrains, preset.grains }, { kWhistles, preset.whistles },
         { kTune, preset.tune },         { kWear, preset.wear },     { kSpace, preset.reverb },
-        { kGuitarSpace, preset.guitarReverb }, { kWildlife, preset.wildlife },
+        { kGuitarSpace, preset.guitarReverb }, { kWildlife, preset.wildlife }, { kChaos, preset.chaos },
     };
 
     for (const auto& [id, value] : values)

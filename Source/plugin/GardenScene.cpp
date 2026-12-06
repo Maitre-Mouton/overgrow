@@ -11,6 +11,9 @@ namespace
 constexpr float kPi = juce::MathConstants<float>::pi;
 constexpr float kCorner = 16.0f;
 
+// overgrow::ChaosModulator::Event values.
+constexpr int kBedSwap = 1, kCallBurst = 2, kGrainStorm = 3, kStutter = 4, kTapeStop = 5, kFilterSweep = 6;
+
 // overgrow::BedKind values (kept as ints so the UI does not depend on the engine headers).
 constexpr int kWater = 1, kAir = 2, kRain = 3, kLife = 4;
 
@@ -65,11 +68,24 @@ juce::Rectangle<float> GardenScene::sceneArea() const
 
 juce::Point<float> GardenScene::tremble() const
 {
-    // Wear: the old film trembles a little (it moves with the boil).
-    if (in.wear <= 0.3f)
+    // Wear: the old film trembles a little (it moves with the boil); Fuck It Up shakes it harder.
+    const float amount = juce::jmax (0.0f, in.wear - 0.3f) * 2.0f + 2.5f * mischief * mischief;
+    if (amount <= 0.0f)
         return {};
-    const float amount = (in.wear - 0.3f) * 2.0f;
-    return { amount * noise (static_cast<float> (boil) * 0.7f, 3), amount * noise (static_cast<float> (boil) * 0.7f, 9) };
+    const juce::Point<float> shake { amount * noise (static_cast<float> (boil) * 0.7f, 3), amount * noise (static_cast<float> (boil) * 0.7f, 9) };
+    // With Fuck It Up, whole pixels: the cached land is then still copied, not resampled (much cheaper).
+    return mischief > 0.0f ? juce::Point<float> (std::round (shake.x), std::round (shake.y)) : shake;
+}
+
+juce::Point<float> GardenScene::jolt() const
+{
+    if (mischief <= 0.0f && stutter <= 0.0f && droop <= 0.0f)
+        return {};
+    // Smooth shaky-cam at high settings, hard judder during a stutter, a slow sag during a tape stop.
+    const float shake = 1.8f * mischief * mischief * mischief;
+    const float judder = 4.0f * stutter * (std::fmod (time * 14.0f, 1.0f) < 0.5f ? 1.0f : -1.0f);
+    // Whole pixels: the cached picture is then still copied, not resampled.
+    return { std::round (shake * noise (time * 7.0f, 71) + judder), std::round (shake * noise (time * 7.0f, 73) + 7.0f * droop * droop) };
 }
 
 //==============================================================================
@@ -142,6 +158,62 @@ void GardenScene::advance (float dt, const Inputs& next)
     windAmount = approach (windAmount, 0.15f + weather (kAir, 0.4f), dt, 0.8f);
     waterAmount = approach (waterAmount, weather (kWater, 0.4f), dt, 0.8f);
     lifeAmount = approach (lifeAmount, weather (kLife, 0.2f), dt, 0.8f);
+
+    // --- Fuck It Up ---------------------------------------------------------------------------
+    // Everything here stays at rest while the knob is at 0, so the garden is exactly itself.
+    mischief = approach (mischief, juce::jlimit (0.0f, 1.0f, juce::jmax (in.chaos, in.chaosActivity)), dt, 0.4f);
+    if (in.chaos <= 0.0f && in.chaosActivity <= 0.0f && mischief < 2.0e-3f)
+        mischief = 0.0f;
+    spinExtra = mischief > 0.0f ? std::fmod (spinExtra + dt * 5.0f * mischief * mischief, 2.0f * kPi) : 0.0f;
+    washHue = std::fmod (washHue + dt * (0.04f + 0.2f * mischief), 1.0f);
+    flash = juce::jmax (0.0f, flash - dt * 2.5f);
+    sweepGlow = juce::jmax (0.0f, sweepGlow - dt * 0.8f);
+    stutter = juce::jmax (0.0f, stutter - dt * 2.0f);
+    droopClock = juce::jmax (0.0f, droopClock - dt);
+    droop = approach (droop, droopClock > 0.0f ? 1.0f : 0.0f, dt, droopClock > 0.0f ? 0.35f : 0.12f);
+    if (droop < 1.0e-3f && droopClock <= 0.0f)
+        droop = 0.0f;
+    if (primed && in.chaosEvents != lastChaosEvents)
+    {
+        // A glitch: lightning from the storm cloud, and something to match it.
+        boltVisible = in.chaosEvent != kCallBurst && in.chaosEvent != kGrainStorm;
+        flash = boltVisible ? 1.0f : 0.4f;
+        boltX = 0.58f + 0.18f * random.nextFloat();
+        boltSeed = random.nextInt (1000);
+        switch (in.chaosEvent)
+        {
+            case kBedSwap:
+                windAmount = juce::jmin (1.4f, windAmount + 0.9f); // a gust blows the old weather away
+                break;
+            case kCallBurst:
+                for (auto& f : flyers) // a flock bursts out of the trees
+                {
+                    const bool fromLeft = random.nextBool();
+                    f.size = 5.0f + 5.0f * random.nextFloat();
+                    f.x = fromLeft ? w * (0.05f + 0.15f * random.nextFloat()) : w * (0.8f + 0.15f * random.nextFloat());
+                    f.y = h * (0.1f + 0.25f * random.nextFloat());
+                    f.vx = (fromLeft ? 1.0f : -1.0f) * (90.0f + 70.0f * random.nextFloat());
+                    f.phase = random.nextFloat() * 6.0f;
+                    f.alive = true;
+                }
+                break;
+            case kGrainStorm:
+                for (auto& sp : sparkles) // the fireflies swarm
+                {
+                    sp.x = w * (0.1f + 0.8f * random.nextFloat());
+                    sp.y = h * (0.35f + 0.5f * random.nextFloat());
+                    sp.age = -0.5f * random.nextFloat();
+                    sp.size = 4.0f + 6.0f * random.nextFloat();
+                    sp.alive = true;
+                }
+                break;
+            case kStutter:   stutter = 1.0f; break;
+            case kTapeStop:  droopClock = 0.9f; break;
+            case kFilterSweep: sweepGlow = 1.0f; washHue = random.nextFloat(); break;
+            default: break;
+        }
+    }
+    lastChaosEvents = in.chaosEvents;
 
     // --- Events from the engine --------------------------------------------------------------
     if (! primed)
@@ -531,21 +603,81 @@ void GardenScene::paint (juce::Graphics& g)
         || backdrop.getHeight() != juce::roundToInt (static_cast<float> (getHeight()) * scale))
         renderBackdrop (scale);
 
+    const auto shaken = jolt(); // Fuck It Up: the whole picture shakes (zero otherwise)
     g.setOpacity (1.0f); // drawImage uses the current colour's alpha
     g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
-    g.drawImage (backdrop, getLocalBounds().toFloat());
+    g.drawImage (backdrop, getLocalBounds().toFloat() + shaken);
 
     {
         juce::Graphics::ScopedSaveState state (g);
-        g.reduceClipRegion (area.reduced (2.5f).toNearestInt()); // inside the ink frame
-        const auto shake = tremble();
-        g.addTransform (juce::AffineTransform::translation (area.getX() + shake.x, area.getY() + shake.y));
-        drawMovers (g);
+        const auto inside = area.reduced (2.5f) + shaken;
+        g.reduceClipRegion (inside.toNearestInt()); // inside the ink frame
+        {
+            juce::Graphics::ScopedSaveState movers (g);
+            const auto shake = tremble();
+            g.addTransform (juce::AffineTransform::translation (area.getX() + shake.x + shaken.x, area.getY() + shake.y + shaken.y));
+            // Fuck It Up: the moving things boil every frame or two (they are redrawn each frame anyway).
+            const doodle::ScopedWobbleBoost boost (1.0f + 2.0f * mischief, mischief > 0.0f ? static_cast<int> (time * (8.0f + 12.0f * mischief)) * 7 : 0);
+            drawMovers (g);
+            if (flash > 0.002f && boltVisible)
+                drawBolt (g);
+        }
+        if (flash > 0.002f)
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.4f * flash * flash));
+            g.fillRect (inside);
+        }
     }
 
     // Washi tape holding the picture down, on top of everything.
     tape (g, { area.getX() + 34.0f, area.getY() + 6.0f }, -0.28f, 62.0f, palette::pink, 3);
     tape (g, { area.getRight() - 34.0f, area.getY() + 6.0f }, 0.26f, 58.0f, palette::butter, 4);
+}
+
+void GardenScene::drawMischief (juce::Graphics& g, juce::Rectangle<float> area)
+{
+    // A colour wash drifting round the hues (brighter after a filter sweep), and a grey sag
+    // during a tape stop.
+    const float wash = 0.1f * mischief + 0.16f * sweepGlow;
+    if (wash > 0.002f)
+    {
+        g.setColour (juce::Colour::fromHSV (washHue, 0.55f, 1.0f, wash));
+        g.fillRect (area);
+    }
+    if (droop > 0.002f)
+    {
+        g.setColour (palette::ink.withAlpha (0.12f * droop));
+        g.fillRect (area);
+    }
+}
+
+void GardenScene::drawBolt (juce::Graphics& g)
+{
+    // A zigzag from under the storm cloud down to the hills, with a little fork.
+    const float w = sceneW(), h = sceneH();
+    const float x0 = w * boltX, y0 = h * 0.16f;
+    const float y1 = groundY (x0) - 4.0f;
+    juce::Path bolt;
+    bolt.startNewSubPath (x0, y0);
+    constexpr int kSteps = 6;
+    juce::Point<float> forkFrom;
+    for (int i = 1; i <= kSteps; ++i)
+    {
+        const float k = static_cast<float> (i) / static_cast<float> (kSteps);
+        const float x = x0 + (i % 2 == 0 ? -1.0f : 1.0f) * (6.0f + 7.0f * std::abs (noise (static_cast<float> (i) * 1.3f, boltSeed))) + 6.0f * k;
+        bolt.lineTo (x, y0 + (y1 - y0) * k);
+        if (i == 2)
+            forkFrom = { x, y0 + (y1 - y0) * k };
+    }
+    bolt.startNewSubPath (forkFrom);
+    bolt.lineTo (forkFrom.translated (-14.0f, 12.0f));
+    bolt.lineTo (forkFrom.translated (-10.0f, 24.0f));
+
+    const float a = juce::jlimit (0.0f, 1.0f, flash * 1.6f);
+    g.setColour (palette::ink.withAlpha (a));
+    g.strokePath (bolt, juce::PathStrokeType (6.0f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+    g.setColour (palette::butter.brighter (0.2f).withAlpha (a));
+    g.strokePath (bolt, juce::PathStrokeType (3.2f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
 }
 
 void GardenScene::renderBackdrop (float scale)
@@ -566,6 +698,8 @@ void GardenScene::renderBackdrop (float scale)
         g.reduceClipRegion (area.toNearestInt());
         const auto shake = tremble();
         g.addTransform (juce::AffineTransform::translation (area.getX() + shake.x, area.getY() + shake.y));
+        // Fuck It Up: the lines go wild, and every one of them boils (not only the ones that usually do).
+        const doodle::ScopedWobbleBoost boost (1.0f + 2.0f * mischief, mischief > 0.0f ? boil * 7 : 0);
         drawScenery (g);
 
         // Wear: yellowed paper, and a scratch or two.
@@ -581,6 +715,8 @@ void GardenScene::renderBackdrop (float scale)
                 g.drawLine (x, 0.0f, x + 3.0f, h, 1.0f);
             }
         }
+        if (mischief > 0.0f || sweepGlow > 0.0f || droop > 0.0f)
+            drawMischief (g, { -10.0f, -10.0f, sceneW() + 20.0f, sceneH() + 20.0f });
     }
     // Round the corners: paper outside the frame's curve.
     for (int corner = 0; corner < 4; ++corner)
@@ -644,7 +780,7 @@ void GardenScene::drawScenery (juce::Graphics& g)
             juce::Path rays;
             for (int i = 0; i < 10; ++i)
             {
-                const float ang = time * 0.15f + static_cast<float> (i) * kPi * 0.2f;
+                const float ang = time * 0.15f + spinExtra + static_cast<float> (i) * kPi * 0.2f;
                 rays.startNewSubPath (c.getPointOnCircumference (r * 1.25f, ang));
                 rays.lineTo (c.getPointOnCircumference (r * (1.6f + 0.15f * sunPulse), ang));
             }
@@ -652,13 +788,37 @@ void GardenScene::drawScenery (juce::Graphics& g)
             juce::Path disc;
             disc.addEllipse (juce::Rectangle<float> (2.0f * r, 2.0f * r).withCentre (c));
             scribble (g, disc, palette::butter.withAlpha (a), 0.9f, boil, 2.0f, palette::ink.withAlpha (a), false);
-            // A sleepy little smile, and rosy cheeks.
-            juce::Path smile;
-            smile.addCentredArc (c.x, c.y + r * 0.1f, r * 0.4f, r * 0.3f, 0.0f, kPi * 0.6f, kPi * 1.4f, true);
             g.setColour (palette::ink.withAlpha (a));
-            g.strokePath (smile, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-            g.fillEllipse (c.x - r * 0.35f - 1.5f, c.y - r * 0.2f - 1.5f, 3.0f, 3.0f);
-            g.fillEllipse (c.x + r * 0.35f - 1.5f, c.y - r * 0.2f - 1.5f, 3.0f, 3.0f);
+            if (mischief > 0.6f)
+            {
+                // Fuck It Up near the top: the sun spins itself dizzy (spiral eyes, a wobbly "o").
+                juce::Path face;
+                for (int eye = 0; eye < 2; ++eye)
+                {
+                    const juce::Point<float> e (c.x + (eye == 0 ? -1.0f : 1.0f) * r * 0.35f, c.y - r * 0.2f);
+                    const float turn = time * 6.0f * (eye == 0 ? 1.0f : -1.0f);
+                    for (int k = 0; k <= 24; ++k)
+                    {
+                        const float t = static_cast<float> (k) / 24.0f;
+                        const auto p = e.getPointOnCircumference (r * 0.22f * t, turn + t * kPi * 4.0f);
+                        if (k == 0)
+                            face.startNewSubPath (p);
+                        else
+                            face.lineTo (p);
+                    }
+                }
+                face.addEllipse (c.x - r * 0.12f, c.y + r * 0.22f, r * 0.24f, r * 0.2f + r * 0.06f * std::sin (time * 9.0f));
+                g.strokePath (face, juce::PathStrokeType (1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+            else
+            {
+                // A sleepy little smile, and rosy cheeks.
+                juce::Path smile;
+                smile.addCentredArc (c.x, c.y + r * 0.1f, r * 0.4f, r * 0.3f, 0.0f, kPi * 0.6f, kPi * 1.4f, true);
+                g.strokePath (smile, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                g.fillEllipse (c.x - r * 0.35f - 1.5f, c.y - r * 0.2f - 1.5f, 3.0f, 3.0f);
+                g.fillEllipse (c.x + r * 0.35f - 1.5f, c.y - r * 0.2f - 1.5f, 3.0f, 3.0f);
+            }
             g.setColour (palette::coral.withAlpha (0.45f * a));
             g.fillEllipse (c.x - r * 0.72f, c.y + r * 0.05f, r * 0.34f, r * 0.2f);
             g.fillEllipse (c.x + r * 0.38f, c.y + r * 0.05f, r * 0.34f, r * 0.2f);
@@ -728,6 +888,34 @@ void GardenScene::drawScenery (juce::Graphics& g)
         g.endTransparencyLayer();
     }
 
+    // Fuck It Up: a grumpy storm cloud rolls in (the lightning comes from it).
+    if (mischief > 0.2f)
+    {
+        const float a = juce::jmin (1.0f, (mischief - 0.2f) * 3.0f);
+        const float bob = 2.0f * std::sin (time * 3.0f);
+        const juce::Rectangle<float> area (w * 0.55f, h * 0.0f + bob, w * 0.24f, h * 0.19f);
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (area.expanded (10.0f).toNearestInt());
+        if (a < 0.99f)
+            g.beginTransparencyLayer (a);
+        puffy (g, cloud (area, 23), mix (palette::cloud, juce::Colour (0xff8f86a8), 0.35f + 0.65f * mischief), 1.2f, 23 + boil, 1.9f);
+        // Cross eyebrows, beady eyes and a frown.
+        const auto c = area.getCentre().translated (0.0f, h * 0.02f);
+        const float s = area.getHeight() * 0.11f;
+        juce::Path face;
+        face.startNewSubPath (c.x - s * 2.4f, c.y - s * 1.5f);
+        face.lineTo (c.x - s * 0.7f, c.y - s * 0.8f);
+        face.startNewSubPath (c.x + s * 2.4f, c.y - s * 1.5f);
+        face.lineTo (c.x + s * 0.7f, c.y - s * 0.8f);
+        face.addCentredArc (c.x, c.y + s * 1.6f, s * 1.1f, s * 0.7f, 0.0f, -kPi * 0.4f, kPi * 0.4f, true);
+        g.setColour (palette::ink);
+        g.strokePath (face, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.fillEllipse (juce::Rectangle<float> (s * 0.9f, s * 0.9f).withCentre (c.translated (-s * 1.3f, 0.0f)));
+        g.fillEllipse (juce::Rectangle<float> (s * 0.9f, s * 0.9f).withCentre (c.translated (s * 1.3f, 0.0f)));
+        if (a < 0.99f)
+            g.endTransparencyLayer();
+    }
+
     // --- Land (cached: it boils at half the rate) ---------------------------------------------
     {
         const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
@@ -738,6 +926,7 @@ void GardenScene::drawScenery (juce::Graphics& g)
         {
             l.scale = scale;
             l.dusk = dusk;
+            const doodle::ScopedWobbleBoost plain (1.0f); // the cached land is drawn as usual, whatever the mischief
             renderLand (variant);
         }
         g.setOpacity (1.0f);
@@ -813,8 +1002,11 @@ void GardenScene::drawScenery (juce::Graphics& g)
             if (i % 2 == 0)
                 scribble (g, leaf ({ base.x + sway * 0.25f, base.y - stem * 0.3f }, 8.0f, 3.0f, (i % 4 == 0) ? -0.5f : kPi + 0.5f),
                           palette::leaf, 0.2f, i + 500, 1.0f, palette::ink, false);
+            auto petals = flowerColours[i % 6];
+            if (mischief > 0.0f) // Fuck It Up: the flowers change colour
+                petals = petals.withRotatedHue (0.5f * mischief * noise (time * 0.7f + static_cast<float> (i) * 3.1f, 61));
             flower (g, { base.x + sway, base.y - stem }, (6.0f + 2.0f * static_cast<float> (i % 3)) * (0.3f + 0.7f * open),
-                    flowerColours[i % 6], i * 13 + boil % 2, open);
+                    petals, i * 13 + boil % 2, open);
         }
     }
 
@@ -1177,7 +1369,7 @@ void GardenScene::drawMovers (juce::Graphics& g)
     // Sparkles (Tune)
     for (const auto& s : sparkles)
     {
-        if (! s.alive)
+        if (! s.alive || s.age < 0.0f)
             continue;
         const float k = s.age / 0.7f;
         const float r = s.size * (0.4f + 0.8f * std::sin (k * kPi));

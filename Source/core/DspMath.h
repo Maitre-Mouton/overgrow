@@ -21,6 +21,16 @@ inline float GainToDb (float gain, float floorDb = -120.0f) noexcept
 }
 
 /** One-pole smoothing coefficient for a time constant in milliseconds. */
+/** Per-sample step that takes `current` towards `target` over a block of `numFrames`, but never
+    faster than `unitsPerSec`: a level ramped "across the block" becomes a step (a click) when the
+    host sends tiny blocks, so the ramp is bounded in time, not in blocks. */
+inline float SlewStep (float current, float target, int numFrames, float unitsPerSec, float sampleRate) noexcept
+{
+    const float n = static_cast<float> (numFrames > 0 ? numFrames : 1);
+    const float maxStep = unitsPerSec / sampleRate;
+    return Clamp ((target - current) / n, -maxStep, maxStep);
+}
+
 inline float OnePoleCoeff (float timeMs, float sampleRate) noexcept
 {
     const float samples = timeMs * 0.001f * sampleRate;

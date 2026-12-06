@@ -10,15 +10,20 @@ using namespace doodle;
 namespace
 {
 constexpr int kWidth = 920;
-constexpr int kHeight = 670;
+constexpr int kHeight = 730;
 constexpr int kMargin = 16;
 constexpr int kSectionHeaderHeight = 20;
-constexpr int kKnobRowHeight = 100;
+constexpr int kKnobRowHeight = 112;
+constexpr int kSectionGap = 14;
+constexpr int kChaosRowHeight = 76;
 constexpr float kMeterFloorDb = -70.0f;
 constexpr float kOpenTopDb = -12.0f; // matches the engine: where the envelope opens the layers fully
 
 const juce::Identifier kColourProperty { "knobColour" };
 const juce::Identifier kFlowerProperty { "flower" };
+const juce::Identifier kChaosProperty { "chaos" };   // the "Fuck It Up" storm cloud
+const juce::Identifier kBoilProperty { "boil" };     // changes while it is up, so its lines boil
+const juce::Colour kThunder { 0xff8f86a8 };
 
 float dbToMeterProportion (float db)
 {
@@ -91,6 +96,11 @@ void OvergrowLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int
     if (slider.getProperties()[kFlowerProperty])
     {
         drawFlowerKnob (g, bounds, sliderPos, angle, hover);
+        return;
+    }
+    if (slider.getProperties()[kChaosProperty])
+    {
+        drawChaosKnob (g, bounds, sliderPos, startAngle, endAngle, angle, hover, static_cast<int> (slider.getProperties()[kBoilProperty]));
         return;
     }
 
@@ -199,6 +209,100 @@ void OvergrowLookAndFeel::drawFlowerKnob (juce::Graphics& g, juce::Rectangle<flo
     g.fillEllipse (juce::Rectangle<float> (br * 0.9f, br * 0.9f).withCentre (bug.getPointOnCircumference (br * 0.85f, angle)));
     g.fillEllipse (juce::Rectangle<float> (br * 0.4f, br * 0.4f).withCentre (bug.getPointOnCircumference (br * 0.4f, angle + 1.9f)));
     g.fillEllipse (juce::Rectangle<float> (br * 0.4f, br * 0.4f).withCentre (bug.getPointOnCircumference (br * 0.4f, angle - 1.9f)));
+}
+
+void OvergrowLookAndFeel::drawChaosKnob (juce::Graphics& g, juce::Rectangle<float> bounds, float value, float startAngle, float endAngle,
+                                         float angle, bool hover, int boil)
+{
+    constexpr float kPi = juce::MathConstants<float>::pi;
+    const auto centre = bounds.getCentre();
+    const float r = bounds.getWidth() * 0.5f - 5.0f;
+    const auto hot = palette::coral.interpolatedWith (juce::Colour (0xff9b72cf), value);
+
+    // Dotted track; the value is a jagged scribble that gets wilder (and boils) as you turn it up.
+    for (float a = startAngle; a <= endAngle + 1.0e-3f; a += 0.24f)
+    {
+        const auto p = centre.getPointOnCircumference (r * 0.9f, a);
+        g.setColour (palette::ink.withAlpha (0.28f));
+        g.fillEllipse (p.x - 1.1f, p.y - 1.1f, 2.2f, 2.2f);
+    }
+    if (angle - startAngle > 0.03f)
+    {
+        juce::Path zig;
+        const int steps = juce::jmax (2, static_cast<int> ((angle - startAngle) / 0.13f));
+        for (int i = 0; i <= steps; ++i)
+        {
+            const float a = startAngle + (angle - startAngle) * static_cast<float> (i) / static_cast<float> (steps);
+            const float amp = r * (0.02f + 0.09f * value) * (i % 2 == 0 ? 1.0f : -1.0f);
+            const auto p = centre.getPointOnCircumference (r * 0.9f + amp, a);
+            if (i == 0)
+                zig.startNewSubPath (p);
+            else
+                zig.lineTo (p);
+        }
+        g.setColour (hover ? hot.brighter (0.15f) : hot);
+        g.strokePath (wobble (zig, 0.4f + 1.4f * value, 17 + boil), juce::PathStrokeType (r * 0.12f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+    }
+
+    // A little cloud: white and asleep at 0, a grumpy thundercloud at the top.
+    const auto puffArea = juce::Rectangle<float> (r * 1.56f, r * 0.8f).withCentre (centre.translated (0.0f, r * 0.02f));
+    {
+        auto shadow = cloud (puffArea, 31);
+        shadow.applyTransform (juce::AffineTransform::translation (1.5f, 2.5f));
+        g.setColour (palette::ink.withAlpha (0.13f));
+        g.fillPath (shadow);
+    }
+    puffy (g, cloud (puffArea, 31), palette::cloud.interpolatedWith (kThunder, 0.15f + 0.85f * value), 0.5f + 1.0f * value, 31 + boil, 1.8f);
+
+    const auto c = puffArea.getCentre().translated (0.0f, r * 0.12f);
+    const float s = r * 0.1f;
+    juce::Path face;
+    g.setColour (palette::ink);
+    if (value < 0.02f)
+    {
+        // Asleep: closed eyes and a small smile.
+        face.addCentredArc (c.x - s * 1.5f, c.y - s * 0.4f, s * 0.6f, s * 0.45f, 0.0f, kPi * 0.6f, kPi * 1.4f, true);
+        face.addCentredArc (c.x + s * 1.5f, c.y - s * 0.4f, s * 0.6f, s * 0.45f, 0.0f, kPi * 0.6f, kPi * 1.4f, true);
+        face.addCentredArc (c.x, c.y + s * 0.5f, s * 0.7f, s * 0.45f, 0.0f, kPi * 0.65f, kPi * 1.35f, true);
+    }
+    else
+    {
+        // Awake, and crosser the higher you go: the brows tilt in, the mouth goes from "o" to a zigzag.
+        const float tilt = s * (0.2f + 1.0f * value);
+        face.startNewSubPath (c.x - s * 2.3f, c.y - s * 1.5f - tilt * 0.5f);
+        face.lineTo (c.x - s * 0.7f, c.y - s * 1.5f + tilt * 0.5f);
+        face.startNewSubPath (c.x + s * 2.3f, c.y - s * 1.5f - tilt * 0.5f);
+        face.lineTo (c.x + s * 0.7f, c.y - s * 1.5f + tilt * 0.5f);
+        if (value < 0.5f)
+        {
+            face.addEllipse (c.x - s * 0.45f, c.y + s * 0.25f, s * 0.9f, s * (0.5f + 0.8f * value));
+        }
+        else
+        {
+            const float mw = s * 1.3f;
+            face.startNewSubPath (c.x - mw, c.y + s * 0.8f);
+            for (int i = 1; i <= 4; ++i)
+                face.lineTo (c.x - mw + mw * 0.5f * static_cast<float> (i), c.y + s * (i % 2 == 0 ? 0.8f : 0.3f));
+        }
+        g.fillEllipse (juce::Rectangle<float> (s * 0.8f, s * 0.8f).withCentre (c.translated (-s * 1.45f, -s * 0.5f)));
+        g.fillEllipse (juce::Rectangle<float> (s * 0.8f, s * 0.8f).withCentre (c.translated (s * 1.45f, -s * 0.5f)));
+    }
+    g.strokePath (face, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // The pointer: a lightning bolt riding the ring.
+    juce::Path bolt;
+    bolt.startNewSubPath (-0.15f, -1.0f);
+    bolt.lineTo (0.5f, -1.0f);
+    bolt.lineTo (0.12f, -0.12f);
+    bolt.lineTo (0.55f, -0.12f);
+    bolt.lineTo (-0.4f, 1.05f);
+    bolt.lineTo (-0.05f, 0.18f);
+    bolt.lineTo (-0.5f, 0.18f);
+    bolt.closeSubPath();
+    const float b = juce::jmax (7.0f, r * 0.26f);
+    const auto tip = centre.getPointOnCircumference (r * 0.9f, angle);
+    bolt.applyTransform (juce::AffineTransform::scale (b).rotated (angle).translated (tip));
+    scribble (g, bolt, palette::butter, 0.3f, 41 + boil, 1.4f, palette::ink, false);
 }
 
 void OvergrowLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& button, const juce::Colour&,
@@ -311,25 +415,44 @@ OvergrowAudioProcessorEditor::OvergrowAudioProcessorEditor (OvergrowAudioProcess
 
     using namespace overgrow::params;
     setupKnob (mainKnob, kOvergrow, "Overgrow",
-               "Overgrow: how overgrown your guitar gets. Everything grows as you turn it up; 0 % is your dry guitar, untouched.",
+               "Overgrow: how overgrown your sound gets. Everything grows as you turn it up; 0 % is your dry input, untouched.",
                palette::pink, true);
+
+    // "Fuck It Up", under the flower: a grumpy little storm cloud.
+    {
+        const juce::String help = "Fuck It Up: lets chaos loose on everything Overgrow adds. The knobs drift on their own, and higher up "
+                                  "the garden glitches: stutters, tape stops, filter sweeps, bursts of birds, sudden weather changes. "
+                                  "Your knobs stay where you put them, 0 % is exactly your sound, and your dry input is never touched.";
+        setupKnob (chaosKnob, kChaos, "fuck it up", help, palette::coral);
+        chaosKnob.slider.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+        chaosKnob.slider.getProperties().set (kChaosProperty, true);
+        chaosKnob.label.setFont (hand (22.0f, true));
+        chaosKnob.label.setJustificationType (juce::Justification::bottomLeft);
+        chaosHint.setFont (hand (14.0f));
+        chaosHint.setColour (juce::Label::textColourId, palette::inkSoft);
+        chaosHint.setJustificationType (juce::Justification::topLeft);
+        chaosHint.setTooltip (help);
+        addAndMakeVisible (chaosHint);
+        chaosKnob.slider.onValueChange = [this] { showChaosAmount (static_cast<float> (chaosKnob.slider.getValue())); };
+        showChaosAmount (static_cast<float> (chaosKnob.slider.getValue()));
+    }
 
     // sound: layers (what you hear), then character (how it sounds)
     setupKnob (knobs[0], kBloom, "Pad", "Pad: a soft pad grown from the notes you play. It swells in behind you and keeps ringing in your key when you stop.", palette::lilac);
-    setupKnob (knobs[1], kNature, "Nature", "Nature: the field recordings (two at once: a stream and a breeze, rain and crickets...) and the little hits your picking sets off. 0 % = none.", palette::leaf);
+    setupKnob (knobs[1], kNature, "Nature", "Nature: the field recordings (two at once: a stream and a breeze, rain and crickets...) and the little hits your notes set off. 0 % = none.", palette::leaf);
     setupKnob (knobs[2], kWildlife, "Wildlife", "Wildlife: birds, frogs and owls calling on their own, here and there, near and far, more of them while you play. Tonal calls are tuned to your key. 0 % = none.", palette::coral);
     setupKnob (knobs[3], kSwell, "Swells", "Swells: some notes come back reversed a moment later, rising out of the reverb.", palette::sky);
     setupKnob (knobs[4], kGrains, "Grains", "Grains: tiny fragments of what you just played, scattered around you, mostly an octave up and some backwards.", palette::butter);
     setupKnob (knobs[5], kWhistles, "Whistles", "Whistles: a whistled counter-melody that answers your playing, always in your key. 0 % = off.", palette::lilac);
     setupKnob (knobs[6], kTune, "Tune", "Tune: the nature hits ring briefly at the notes you play instead of a plain click. Body picks what they ring like.", palette::peach);
     setupKnob (knobs[7], kBody, "Body", "Body: what the Tune ring is made of. Kalimba (bright tine), Marimba (warm wooden bar), Glass (shimmery bell), Pure (plain tone).", palette::pink);
-    setupKnob (knobs[8], kWear, "Wear", "Wear: worn-tape character on everything Overgrow adds: gentle wobble, lo-fi grit, soft dropouts. Your guitar stays clean.", palette::bark.brighter (0.3f));
-    setupKnob (knobs[9], kSpace, "Reverb", "Reverb: the soft, misty space around the textures. It dips when you pick and blooms back in the gaps.", palette::sky);
-    setupKnob (knobs[10], kGuitarSpace, "Guitar Verb", "Guitar Reverb: how much of your guitar itself goes into the reverb. The dry guitar is never changed.", palette::mint);
+    setupKnob (knobs[8], kWear, "Wear", "Wear: worn-tape character on everything Overgrow adds: gentle wobble, lo-fi grit, soft dropouts. Your dry sound stays clean.", palette::bark.brighter (0.3f));
+    setupKnob (knobs[9], kSpace, "Reverb", "Reverb: the soft, misty space around the textures. It dips when you play and blooms back in the gaps.", palette::sky);
+    setupKnob (knobs[10], kGuitarSpace, "Input Verb", "Input Reverb: how much of your own sound (the input itself) goes into the reverb. The dry input is never changed.", palette::mint);
     setupKnob (knobs[11], kTextureLevel, "Volume", "Texture Level: overall volume of everything Overgrow adds.", palette::butter);
 
     // nature: one EQ for all the nature sounds, then the field recordings
-    setupKnob (knobs[12], kEqLowCut, "Low Cut", "Low Cut: removes the rumble below this frequency from all the nature sounds. Off = full range. Your guitar is not affected.", palette::sky);
+    setupKnob (knobs[12], kEqLowCut, "Low Cut", "Low Cut: removes the rumble below this frequency from all the nature sounds. Off = full range. Your input is not affected.", palette::sky);
     setupKnob (knobs[13], kEqLow, "Low", "Low: bass of all the nature sounds (below about 250 Hz).", palette::sky);
     setupKnob (knobs[14], kEqMid, "Mid", "Mid: body of all the nature sounds (around 1 kHz).", palette::sky);
     setupKnob (knobs[15], kEqHigh, "High", "High: air and hiss of all the nature sounds (above about 5 kHz).", palette::sky);
@@ -342,9 +465,9 @@ OvergrowAudioProcessorEditor::OvergrowAudioProcessorEditor (OvergrowAudioProcess
     setupKnob (knobs[20], kRelease, "Release", "Release: how long the pad, the field recordings and the grains stay open after you stop.", palette::pink);
 
     sections = { {
-        { "layers", "what grows around your guitar", 0, 0, 6, {} },
+        { "layers", "what grows around your sound", 0, 0, 6, {} },
         { "character", "how it sounds", 0, 6, 6, {} },
-        { "nature EQ", "tone of all the nature sounds, never your guitar", 1, 12, 4, {} },
+        { "nature EQ", "tone of all the nature sounds, never your input", 1, 12, 4, {} },
         { "field recordings", "two play at once", 1, 16, 2, {} },
         { "response", "how it follows your playing", 2, 18, 3, {} },
     } };
@@ -355,7 +478,7 @@ OvergrowAudioProcessorEditor::OvergrowAudioProcessorEditor (OvergrowAudioProcess
         tab->setRadioGroupId (1);
         addAndMakeVisible (*tab);
     }
-    soundTab.setTooltip ("sound: what Overgrow adds to your guitar and how it sounds.");
+    soundTab.setTooltip ("sound: what Overgrow adds to your sound and how it sounds.");
     natureTab.setTooltip ("nature: tone of the nature sounds (EQ) and how often the field recordings change.");
     feelTab.setTooltip ("feel: how Overgrow reacts to your playing.");
     soundTab.onClick = [this] { if (soundTab.getToggleState()) showPage (0); };
@@ -464,6 +587,19 @@ void OvergrowAudioProcessorEditor::setupKnob (Knob& knob, const char* paramId, c
             box->setFont (hand (large ? 18.0f : 14.0f));
 }
 
+int OvergrowAudioProcessorEditor::showChaosAmount (float chaos)
+{
+    const int percent = juce::roundToInt (juce::jlimit (0.0f, 1.0f, chaos) * 100.0f);
+    if (percent != chaosPercent)
+    {
+        chaosPercent = percent;
+        const char* mood = percent == 0 ? "all calm" : percent < 25 ? "a bit loose" : percent < 50 ? "getting weird"
+                         : percent < 75 ? "it's a mess" : percent < 100 ? "chaos!!" : "everything!!!";
+        chaosHint.setText (juce::String (percent) + " %  -  " + mood, juce::dontSendNotification);
+    }
+    return percent;
+}
+
 float OvergrowAudioProcessorEditor::param (const char* id) const
 {
     if (auto* p = audioProcessor.getParameters().getParameter (id))
@@ -517,7 +653,7 @@ void OvergrowAudioProcessorEditor::paint (juce::Graphics& g)
         auto m = meterArea.toFloat();
         g.setColour (palette::inkSoft);
         g.setFont (hand (15.0f));
-        g.drawText ("your guitar", m.removeFromTop (20.0f), juce::Justification::centredLeft);
+        g.drawText ("your input", m.removeFromTop (20.0f), juce::Justification::centredLeft);
         auto bar = m.removeFromTop (22.0f);
         juce::Path frame;
         frame.addRoundedRectangle (bar, 9.0f);
@@ -686,11 +822,19 @@ void OvergrowAudioProcessorEditor::renderBackground (float scale)
     }
     g.setColour (palette::inkSoft);
     g.setFont (hand (15.0f));
-    g.drawText ("a little garden grows around your guitar", kMargin + 200, 19, 330, 24, juce::Justification::centredLeft);
+    g.drawText ("a little garden grows around your sound", kMargin + 200, 19, 330, 24, juce::Justification::centredLeft);
 
     // Cards
     card (g, leftCard.toFloat(), 11);
     card (g, rightCard.toFloat(), 12);
+
+    // A dotted line between the flower and "fuck it up".
+    if (! chaosArea.isEmpty())
+        for (int x = chaosArea.getX() + 14; x < chaosArea.getRight() - 12; x += 9)
+        {
+            g.setColour (palette::ink.withAlpha (0.22f));
+            g.fillEllipse (static_cast<float> (x), static_cast<float> (chaosArea.getY()) - 1.0f, 2.2f, 2.2f);
+        }
 
     // Section headers of the current page
     for (const auto& section : sections)
@@ -747,12 +891,20 @@ void OvergrowAudioProcessorEditor::resized()
     nowLabel.setBounds (status);
     area.removeFromBottom (6);
 
-    // Left card: the big flower
+    // Left card: the big flower, and "fuck it up" under it
     leftCard = area.removeFromLeft (230);
     {
         auto c = leftCard.reduced (10, 8);
         mainKnob.label.setBounds (c.removeFromTop (30));
+        chaosArea = c.removeFromBottom (kChaosRowHeight);
         mainKnob.slider.setBounds (c);
+
+        auto row = chaosArea.withTrimmedTop (4);
+        chaosKnob.slider.setBounds (row.removeFromLeft (row.getHeight() + 4).withTrimmedLeft (4));
+        row.removeFromLeft (6);
+        const int mid = row.getCentreY();
+        chaosKnob.label.setBounds (row.withBottom (mid + 4));
+        chaosHint.setBounds (row.withTop (mid + 4));
     }
     area.removeFromLeft (14);
 
@@ -765,7 +917,7 @@ void OvergrowAudioProcessorEditor::resized()
         tabs.removeFromLeft (2);
     }
     rightCard = area;
-    auto pages = area.reduced (8, 6);
+    auto pages = area.reduced (8, 6).withTrimmedTop (10);
 
     const int cellWidth = pages.getWidth() / kKnobsPerRow;
     for (int p = 0; p < kNumPages; ++p)
@@ -777,7 +929,7 @@ void OvergrowAudioProcessorEditor::resized()
                 continue;
             section.header = rows.removeFromTop (kSectionHeaderHeight);
             auto line = rows.removeFromTop (kKnobRowHeight);
-            rows.removeFromTop (6);
+            rows.removeFromTop (kSectionGap);
             for (int i = 0; i < section.numKnobs; ++i)
             {
                 auto& knob = knobs[static_cast<size_t> (section.firstKnob + i)];
@@ -855,7 +1007,19 @@ void OvergrowAudioProcessorEditor::timerCallback()
     in.whistleNote = t.whistleNote.load (relaxed);
     in.keyRoot = t.keyRoot.load (relaxed);
     in.minor = t.keyMinor.load (relaxed);
+    in.chaos = param (kChaos);
+    in.chaosActivity = t.chaosActivity.load (relaxed);
+    in.chaosEvents = t.chaosEvents.load (relaxed);
+    in.chaosEvent = t.chaosEvent.load (relaxed);
     garden.advance (dt, in);
+
+    // "Fuck It Up": how bad it is, and the storm cloud's lines boil while it is up.
+    const int percent = showChaosAmount (in.chaos);
+    if (percent > 0 && ++chaosTick % 4 == 0)
+    {
+        chaosKnob.slider.getProperties().set (kBoilProperty, chaosTick / 4);
+        chaosKnob.slider.repaint();
+    }
 
     if (--statusCountdown <= 0)
     {

@@ -14,10 +14,13 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
 
+#include "GardenScene.h"
 #include "Parameters.h"
+#include "PluginEditor.h"
 #include "PluginProcessor.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -435,6 +438,55 @@ int main (int argc, char* argv[])
     writeWav (outDir.getChildFile ("render_test.wav"), out, kRate);
     writeWav (outDir.getChildFile ("render_test_input.wav"), guitar, kRate);
 
+    // --- Host bypass (Live's device on/off): the wet layer glides out and back, never cut ---
+    std::printf ("\nHost bypass\n");
+    {
+        r.render (&guitar, out, static_cast<int> (1.0 * kRate)); // the wet layer is ringing now
+        juce::AudioBuffer<float> buf (2, kBlock);
+        juce::MidiBuffer midi;
+        auto runBlocks = [&] (bool bypassed, int frames, std::vector<float>& left)
+        {
+            for (int done = 0; done < frames; done += kBlock)
+            {
+                buf.clear(); // silent input: the output is the wet layer alone
+                if (bypassed)
+                    proc->processBlockBypassed (buf, midi);
+                else
+                    proc->processBlock (buf, midi);
+                for (int i = 0; i < kBlock; ++i)
+                    left.push_back (buf.getSample (0, i));
+            }
+        };
+        auto rms = [] (const std::vector<float>& x, size_t from, size_t n)
+        {
+            double e = 0.0;
+            for (size_t i = from; i < from + n; ++i)
+                e += static_cast<double> (x[i]) * x[i];
+            return std::sqrt (e / static_cast<double> (n));
+        };
+
+        std::vector<float> before, during, afterResume;
+        runBlocks (false, kBlock, before);
+        runBlocks (true, static_cast<int> (0.1 * kRate), during);
+        runBlocks (false, static_cast<int> (0.05 * kRate), afterResume);
+
+        const double preRms = rms (before, before.size() - 64, 64);
+        const double firstRms = rms (during, 0, 64);
+        float tailPeak = 0.0f;
+        for (size_t i = static_cast<size_t> (0.04 * kRate); i < during.size(); ++i)
+            tailPeak = juce::jmax (tailPeak, std::abs (during[i]));
+        float maxStep = 0.0f;
+        for (size_t i = 1; i < during.size(); ++i)
+            maxStep = juce::jmax (maxStep, std::abs (during[i] - during[i - 1]));
+
+        check (preRms > 1.0e-3, "wet layer ringing before bypass (rms " + juce::String (preRms, 4) + ")");
+        check (firstRms > 0.5 * preRms, "bypass does not cut the wet layer dead (rms " + juce::String (firstRms, 4)
+                                            + " just after vs " + juce::String (preRms, 4) + " before)");
+        check (tailPeak == 0.0f, "after 40 ms of bypass only the dry signal is left (wet peak " + juce::String (tailPeak) + ")");
+        check (std::abs (afterResume.front()) < 1.0e-3f, "un-bypass fades the wet layer back in from silence");
+        juce::ignoreUnused (maxStep);
+    }
+
     // --- Sample-rate change: pools are reloaded at the new rate --------------------
     std::printf ("\nSample-rate change to 44.1 kHz\n");
     proc->prepareToPlay (44100.0, kBlock);
@@ -707,6 +759,198 @@ int main (int argc, char* argv[])
             for (int i = 0; i < offFrames; ++i)
                 worst = juce::jmax (worst, std::abs (heard.getSample (ch, i) - dryIn.getSample (0, i)));
         check (worst == 0.0f, "Overgrow off: the dry guitar passes untouched, tails and all (max diff " + juce::String (worst) + ")");
+    }
+
+    // --- Fuck It Up: 60 s at the top, a 0 -> 100 % sweep to listen to, and the garden going wild ---
+    {
+        std::printf ("\nFuck It Up\n");
+        using namespace overgrow::params;
+        auto kit = prepared();
+        Renderer rk (*kit, kBlock);
+        const auto& tel = kit->getTelemetry();
+        {
+            int stableBlocks = 0, lastTotal = -1;
+            const auto deadline = juce::Time::getMillisecondCounterHiRes() + 30000.0;
+            while (stableBlocks < 100 && juce::Time::getMillisecondCounterHiRes() < deadline)
+            {
+                juce::AudioBuffer<float> scratch;
+                rk.render (nullptr, scratch, kBlock, true);
+                const int total = tel.poolSize[0].load() + tel.poolSize[1].load() + tel.poolSize[2].load();
+                stableBlocks = (total == lastTotal && tel.poolSize[kBedPool].load() >= 2 && tel.poolSize[kCallPool].load() >= 2) ? stableBlocks + 1 : 0;
+                lastTotal = total;
+            }
+            juce::AudioBuffer<float> settle;
+            rk.render (nullptr, settle, static_cast<int> (6.0 * kRate));
+        }
+
+        // Fuck It Up only plays with a copy of the knobs: every parameter must read the same afterwards.
+        setParam (*kit, kOvergrow, 0.7f);
+        setParam (*kit, kChaos, 1.0f);
+        auto& allParams = kit->getParameters().processor.getParameters();
+        std::vector<float> knobsBefore;
+        for (auto* param : allParams)
+            knobsBefore.push_back (param->getValue());
+
+        // The wet layer alone (the dry input is never touched): its peak, and whether it stayed finite.
+        const auto measure = [] (const juce::AudioBuffer<float>& rendered, const juce::AudioBuffer<float>& dry, float& wetMax, bool& allFinite) {
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < rendered.getNumSamples(); ++i)
+                {
+                    const float v = rendered.getSample (ch, i);
+                    allFinite = allFinite && std::isfinite (v);
+                    wetMax = juce::jmax (wetMax, std::abs (v - dry.getSample (0, i)));
+                }
+        };
+
+        const auto phrase = makeGuitar (kRate, 60.0, 9876);
+        juce::AudioBuffer<float> heard;
+        const int heapBefore = gTrappedHeapOps.load();
+        const uint32_t eventsBefore = tel.chaosEvents.load(), bedsBefore = tel.bedChanges.load();
+        uint32_t lastEvents = eventsBefore;
+        std::array<int, 8> kinds {};
+        float activityPeak = 0.0f, lowestLimiter = 1.0f;
+        rk.render (&phrase, heard, phrase.getNumSamples(), false, [&] {
+            activityPeak = juce::jmax (activityPeak, tel.chaosActivity.load());
+            lowestLimiter = juce::jmin (lowestLimiter, tel.limiterGain.load());
+            if (tel.chaosEvents.load() != lastEvents)
+            {
+                lastEvents = tel.chaosEvents.load();
+                ++kinds[static_cast<size_t> (juce::jlimit (0, 7, tel.chaosEvent.load()))];
+            }
+        });
+        const int heapOps = gTrappedHeapOps.load() - heapBefore;
+        float wetPeak = 0.0f;
+        bool wildFinite = true;
+        measure (heard, phrase, wetPeak, wildFinite);
+        const uint32_t events = tel.chaosEvents.load() - eventsBefore, bedChanges = tel.bedChanges.load() - bedsBefore;
+        int kindsSeen = 0;
+        for (int k = 1; k < 8; ++k)
+            kindsSeen += kinds[static_cast<size_t> (k)] > 0 ? 1 : 0;
+        check (wildFinite, "60 s at 100 %: no NaN/Inf");
+        check (wetPeak < juce::Decibels::decibelsToGain (-1.0f),
+               "60 s at 100 %: the garden peaks at " + juce::String (juce::Decibels::gainToDecibels (wetPeak), 1) + " dBFS (under -1), the limiter went down to "
+                   + juce::String (juce::Decibels::gainToDecibels (lowestLimiter), 1) + " dB");
+        check (heapOps == 0, "60 s at 100 %: processBlock() heap operations: " + juce::String (heapOps));
+        check (events >= 8 && kindsSeen >= 3, "60 s at 100 %: " + juce::String (events) + " glitches of " + juce::String (kindsSeen) + " kinds, activity up to "
+                                                  + juce::String (activityPeak, 2));
+        check (bedChanges >= 4, "60 s at 100 %: the field recordings change " + juce::String (bedChanges) + " times (Nature Change is 40 s)");
+        int changed = 0;
+        for (int i = 0; i < allParams.size(); ++i)
+            changed += juce::exactlyEqual (allParams[i]->getValue(), knobsBefore[static_cast<size_t> (i)]) ? 0 : 1;
+        check (changed == 0, "no knob was moved by the mischief (" + juce::String (changed) + " changed)");
+
+        // For listening: the knob swept from 0 to 100 % over a minute of playing.
+        setParam (*kit, kChaos, 0.0f);
+        {
+            juce::AudioBuffer<float> calm;
+            rk.render (&phrase, calm, static_cast<int> (8.0 * kRate)); // back to its quiet self
+        }
+        const auto sweepIn = makeGuitar (kRate, 60.0, 4321);
+        int block = 0;
+        const int blocks = sweepIn.getNumSamples() / kBlock;
+        rk.render (&sweepIn, heard, sweepIn.getNumSamples(), false, [&] {
+            setParam (*kit, kChaos, juce::jlimit (0.0f, 1.0f, static_cast<float> (++block) / static_cast<float> (blocks)));
+        });
+        float sweepPeak = 0.0f;
+        bool sweepFinite = true;
+        measure (heard, sweepIn, sweepPeak, sweepFinite);
+        check (sweepFinite && sweepPeak < juce::Decibels::decibelsToGain (-1.0f),
+               "sweep 0 -> 100 %: garden peak " + juce::String (juce::Decibels::gainToDecibels (sweepPeak), 1) + " dBFS");
+        writeWav (outDir.getChildFile ("listen_chaos.wav"), heard, kRate);
+        writeWav (outDir.getChildFile ("listen_chaos_input.wav"), sweepIn, kRate);
+
+        // The garden goes wild with it (driven by hand: offline there is no timer).
+        std::unique_ptr<juce::AudioProcessorEditor> editorBase (kit->createEditor());
+        auto* editor = dynamic_cast<OvergrowAudioProcessorEditor*> (editorBase.get());
+        check (editor != nullptr, "editor created for the Fuck It Up garden");
+        if (editor != nullptr)
+        {
+            auto& garden = editor->gardenForTesting();
+            GardenScene::Inputs in;
+            const auto norm = [&] (const char* id) { return kit->getParameters().getParameter (id)->getValue(); };
+            in.macro = norm (kOvergrow);
+            in.nature = norm (kNature);
+            in.wildlife = norm (kWildlife);
+            in.pad = norm (kBloom);
+            in.swells = norm (kSwell);
+            in.grains = norm (kGrains);
+            in.whistles = norm (kWhistles);
+            in.tune = norm (kTune);
+            in.wear = norm (kWear);
+            in.space = norm (kSpace);
+            in.activity = 0.6f;
+            in.open = 0.3f;
+            in.padLevel = 0.3f;
+            in.bedKind[0] = 1;
+            in.bedKind[1] = 4;
+            in.bedGain[0] = in.bedGain[1] = 0.5f;
+            in.keyRoot = 4;
+            const auto run = [&] (float seconds, int glitchEveryFrames) {
+                const int frames = static_cast<int> (seconds * 30.0f);
+                for (int f = 0; f < frames; ++f)
+                {
+                    if (glitchEveryFrames > 0 && f % glitchEveryFrames == glitchEveryFrames - 1)
+                    {
+                        ++in.chaosEvents;
+                        in.chaosEvent = 1 + static_cast<int> (in.chaosEvents % 6);
+                    }
+                    garden.advance (1.0f / 30.0f, in);
+                }
+            };
+            const auto savePng = [&] (const juce::Image& image, const char* name) {
+                const auto png = outDir.getChildFile (name);
+                png.deleteFile();
+                if (auto stream = png.createOutputStream())
+                    juce::PNGImageFormat().writeImageToStream (image, *stream);
+            };
+            const auto strike = [&] (int kind) {
+                ++in.chaosEvents;
+                in.chaosEvent = kind;
+                garden.advance (1.0f / 30.0f, in);
+                garden.advance (1.0f / 30.0f, in);
+            };
+
+            setParam (*kit, kChaos, 0.5f);
+            in.chaos = 0.5f;
+            in.chaosActivity = 0.45f;
+            run (3.0f, 0);
+            savePng (editor->createComponentSnapshot (editor->getLocalBounds()), "editor_chaos_half.png");
+
+            setParam (*kit, kChaos, 1.0f);
+            in.chaos = 1.0f;
+            in.chaosActivity = 0.9f;
+            run (3.0f, 0);
+            strike (1); // a bed swap: lightning
+            savePng (editor->createComponentSnapshot (editor->getLocalBounds()), "editor_chaos.png");
+            savePng (garden.createComponentSnapshot (garden.getLocalBounds(), true, 2.0f), "garden_chaos_x2.png");
+
+            // Paint cost at 2x, at 100 % with glitches every 1.5 s, and the same garden at 0 % (the budget is ~6 ms a frame).
+            const auto msPerFrame = [&] (int glitchEveryFrames) {
+                juce::Image image (juce::Image::ARGB, garden.getWidth() * 2, garden.getHeight() * 2, true);
+                double totalMs = 0.0;
+                constexpr int kFrames = 240;
+                for (int f = 0; f < kFrames; ++f)
+                {
+                    if (glitchEveryFrames > 0 && f % glitchEveryFrames == glitchEveryFrames - 1)
+                    {
+                        ++in.chaosEvents;
+                        in.chaosEvent = 1 + static_cast<int> (in.chaosEvents % 6);
+                    }
+                    garden.advance (1.0f / 30.0f, in);
+                    juce::Graphics g (image);
+                    g.addTransform (juce::AffineTransform::scale (2.0f));
+                    const auto start = std::chrono::steady_clock::now();
+                    garden.paintEntireComponent (g, true);
+                    totalMs += std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - start).count();
+                }
+                return totalMs / kFrames;
+            };
+            const double wildMs = msPerFrame (45);
+            in.chaos = in.chaosActivity = 0.0f;
+            run (3.0f, 0);
+            const double calmMs = msPerFrame (0);
+            std::printf ("  [info] garden paint at 2x: %.2f ms a frame at 100 %%, %.2f ms at 0 %% (budget ~6 ms)\n", wildMs, calmMs);
+        }
     }
 
     // --- Stable Audio pantry: fresh sounds replace the stock ones -------------------------

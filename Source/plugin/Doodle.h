@@ -46,6 +46,21 @@ float noise (float x, int seed) noexcept;
 /** Re-draws `path` as if by hand: resampled every `step` px and pushed in and out by up to `amount` px. */
 juce::Path wobble (const juce::Path& path, float amount, int seed, float step = 6.0f);
 
+/** While one lives, every wobble is `factor` times the normal amount and its seed is shifted by `seedShift`
+    (changing the shift makes every line boil). The garden goes wild with "Fuck It Up". Message thread only. */
+class ScopedWobbleBoost
+{
+public:
+    explicit ScopedWobbleBoost (float factor, int seedShift = 0) noexcept;
+    ~ScopedWobbleBoost() noexcept;
+    ScopedWobbleBoost (const ScopedWobbleBoost&) = delete;
+    ScopedWobbleBoost& operator= (const ScopedWobbleBoost&) = delete;
+
+private:
+    float previousFactor;
+    int previousShift;
+};
+
 /** Crayon fill (slightly off the lines, lightly hatched) and a wobbly ink outline. */
 void scribble (juce::Graphics& g, const juce::Path& shape, juce::Colour fill, float wobbleAmount, int seed,
                float inkWidth = 2.0f, juce::Colour inkColour = palette::ink, bool hatch = true);

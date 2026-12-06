@@ -75,6 +75,7 @@ private:
         float gain = 0.0f;
         float gainTarget = 0.0f;
         float reL[kMaxModes] {}, imL[kMaxModes] {}, reR[kMaxModes] {}, imR[kMaxModes] {};
+        float taper[kMaxModes] {}; // per-mode level near the top of the range (ramped, never jumps)
     };
 
     struct Mode
@@ -100,6 +101,9 @@ private:
     float inputEnv_ = 0.0f;
     float envRelease_ = 0.0f;
     float limiterGain_ = 1.0f;
+    float outputEnv_ = 0.0f;     // peak envelope of the ring (the limiter works on envelopes, not on the waveform)
+    float bandNorm_ = -1.0f;     // output level per band count, ramped (< 0: not set yet)
+    float outputEnvRelease_ = 0.0f;
     float limiterAttack_ = 0.0f;
     float limiterRelease_ = 0.0f;
 };

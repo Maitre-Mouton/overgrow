@@ -1770,6 +1770,522 @@ void TestCallDetails()
     CHECK (worst <= 1.0001f, "tuning moves at most a semitone (worst %.4f)", worst);
 }
 
+//==============================================================================
+// "Fuck It Up" (chaos)
+
+/** A small garden for the chaos tests: hits, four kinds of beds, calls. */
+void LoadChaosGarden (OvergrowEngine& engine, Ledger& ledger)
+{
+    uint32_t id = 1000;
+    auto add = [&] (PoolId pool, Sample* s)
+    {
+        ledger.alive.insert (s);
+        engine.Commands().Push ({ EngineCommand::Type::AddSample, pool, s });
+    };
+    for (int i = 0; i < 6; ++i)
+        add (PoolId::OneShots, MakePing (id++, PoolId::OneShots, 400.0f + 60.0f * static_cast<float> (i), 0.4f));
+    const BedKind kinds[] = { BedKind::Water, BedKind::Air, BedKind::Rain, BedKind::Life };
+    for (int i = 0; i < 4; ++i)
+    {
+        Sample* s = MakePing (id++, PoolId::Beds, 110.0f * static_cast<float> (i + 1), 6.0f);
+        s->kind = kinds[i];
+        add (PoolId::Beds, s);
+    }
+    for (int i = 0; i < 4; ++i)
+        add (PoolId::Calls, MakePing (id++, PoolId::Calls, 1500.0f + 300.0f * static_cast<float> (i), 0.8f));
+}
+
+/** Plucks every 450 ms, in E minor. */
+std::vector<float> ChaosPhrase (float seconds)
+{
+    std::vector<float> in (static_cast<size_t> (seconds * kRate), 0.0f);
+    const float notes[] = { 164.8f, 196.0f, 246.9f, 329.6f, 293.7f, 220.0f };
+    const int count = static_cast<int> ((seconds - 0.5f) / 0.45f);
+    for (int k = 0; k < count; ++k)
+        AddPluck (in, static_cast<size_t> ((0.1f + 0.45f * static_cast<float> (k)) * kRate), 0.2f + 0.05f * static_cast<float> (k % 5),
+                  notes[k % 6], 0.45f);
+    return in;
+}
+
+void TestSafetyLimiter()
+{
+    std::printf ("SafetyLimiter\n");
+    SafetyLimiter lim;
+    lim.Init (kRate);
+
+    // Quiet material passes bit-exact.
+    std::vector<float> l (4800), r (4800);
+    for (size_t i = 0; i < l.size(); ++i)
+        l[i] = r[i] = 0.8f * std::sin (2.0f * kPi * 440.0f * static_cast<float> (i) / kRate);
+    auto l0 = l, r0 = r;
+    lim.Process (l.data(), r.data(), static_cast<int> (l.size()));
+    const auto lat = static_cast<size_t> (lim.Latency());
+    bool untouched = lat > 0 && lat < 128;
+    for (size_t i = 0; i < l.size(); ++i)
+        untouched = untouched && l[i] == (i < lat ? 0.0f : l0[i - lat]) && r[i] == (i < lat ? 0.0f : r0[i - lat]);
+    CHECK (untouched, "a -1.9 dBFS sine must pass untouched (just delayed by %d samples)", lim.Latency());
+    CHECK (lim.TakeMinGain() == 1.0f, "no gain reduction on quiet material");
+
+    // Twice too loud: held under the ceiling, smoothly (no sample-to-sample jump bigger than the sine's own).
+    for (size_t i = 0; i < l.size(); ++i)
+        l[i] = r[i] = 1.6f * std::sin (2.0f * kPi * 440.0f * static_cast<float> (i) / kRate);
+    lim.Process (l.data(), r.data(), static_cast<int> (l.size()));
+    float peak = 0.0f, jump = 0.0f;
+    for (size_t i = 1; i < l.size(); ++i)
+    {
+        peak = std::max (peak, std::fabs (l[i]));
+        jump = std::max (jump, std::fabs (l[i] - l[i - 1]));
+    }
+    CHECK (peak <= SafetyLimiter::kCeiling, "peak %.4f over the ceiling", peak);
+    CHECK (jump < 1.6f * 2.0f * kPi * 440.0f / kRate * 1.05f, "limiter made a jump of %.4f", jump);
+    CHECK (lim.TakeMinGain() < 0.6f, "the limiter should be working hard");
+
+    std::vector<float> bad (lat + 8, 0.1f), badR (lat + 8, 0.1f);
+    bad[0] = std::nanf ("");
+    lim.Process (bad.data(), badR.data(), static_cast<int> (bad.size()));
+    bool finite = true;
+    for (float v : bad)
+        finite = finite && std::isfinite (v);
+    CHECK (finite && bad[lat] == 0.0f, "a NaN must not get through");
+}
+
+void TestChaosModulator()
+{
+    std::printf ("ChaosModulator\n");
+    // Glitches are rare and only higher up the knob.
+    auto countEvents = [] (float amount, float seconds)
+    {
+        ChaosModulator c;
+        c.Init (kRate, 99u);
+        const int blocks = static_cast<int> (seconds * kRate / 256.0f);
+        for (int b = 0; b < blocks; ++b)
+            c.Advance (amount, 256);
+        return c.EventCount();
+    };
+    const uint32_t quiet = countEvents (0.0f, 120.0f), low = countEvents (0.25f, 120.0f), mid = countEvents (0.5f, 120.0f),
+                   full = countEvents (1.0f, 120.0f);
+    std::printf ("  events in 2 minutes: 0 %% -> %u, 25 %% -> %u, 50 %% -> %u, 100 %% -> %u\n", quiet, low, mid, full);
+    CHECK (quiet == 0, "chaos 0 must do nothing (%u events)", quiet);
+    CHECK (low <= 3, "25 %% should be mostly drifting, not glitching (%u events)", low);
+    CHECK (mid >= 2 && mid < full, "50 %% should glitch now and then (%u events)", mid);
+    CHECK (full >= 20, "100 %% should glitch often (%u events in 2 minutes)", full);
+
+    // Idle at 0: not active, so the engine skips it entirely.
+    ChaosModulator c;
+    c.Init (kRate, 7u);
+    c.Advance (0.0f, 256);
+    CHECK (! c.Active() && c.Activity() == 0.0f, "chaos at 0 must be idle");
+    c.Advance (1.0f, 256);
+    CHECK (c.Active(), "turning it up wakes it");
+    for (int b = 0; b < 2000; ++b)
+        c.Advance (0.0f, 256);
+    CHECK (! c.Active() && c.Depth() == 0.0f, "back at 0 it settles and goes idle again");
+}
+
+void TestChaos()
+{
+    std::printf ("Fuck It Up (engine)\n");
+    Ledger ledger;
+    auto engine = std::make_unique<OvergrowEngine>();
+    engine->SetPoolCapacities (8, 4, 6);
+    engine->Init (kRate);
+    LoadChaosGarden (*engine, ledger);
+
+    EngineParams user;
+    user.macro = 0.8f;
+    user.wildlifeAmount = 0.6f;
+    user.whistleAmount = 0.0f; // switched off: must stay off
+    user.chaosAmount = 1.0f;
+    engine->SetParams (user);
+
+    struct Range
+    {
+        float lo = 1.0e9f, hi = -1.0e9f;
+        void Add (float v) { lo = std::min (lo, v); hi = std::max (hi, v); }
+        float Span() const { return hi - lo; }
+    };
+    Range wear, tune, grains, eqHigh, space, bedInterval;
+    float whistleMax = 0.0f, activityMax = 0.0f, peak = 0.0f;
+    bool finite = true;
+    std::set<int> kinds;
+
+    const auto in = ChaosPhrase (60.0f);
+    std::vector<float> outL (in.size()), outR (in.size());
+    gTrappedHeapOps = 0;
+    const uint32_t changesBefore = engine->Telemetry().bedChanges.load();
+    for (size_t pos = 0; pos < in.size(); pos += 200)
+    {
+        const int n = static_cast<int> (std::min<size_t> (200, in.size() - pos));
+        engine->SetParams (user);
+        tlTrap = true;
+        engine->Process (in.data() + pos, outL.data() + pos, outR.data() + pos, n);
+        tlTrap = false;
+        const EngineParams& live = engine->LiveParams();
+        wear.Add (live.wearAmount);
+        tune.Add (live.tuneAmount);
+        grains.Add (live.grainAmount);
+        eqHigh.Add (live.eqHighDb);
+        space.Add (live.spaceAmount);
+        if (pos > static_cast<size_t> (3.0f * kRate)) // once the knob has been followed up
+            bedInterval.Add (live.bedIntervalSec);
+        whistleMax = std::max (whistleMax, live.whistleAmount);
+        const auto& t = engine->Telemetry();
+        activityMax = std::max (activityMax, t.chaosActivity.load());
+        if (t.chaosEvents.load() > 0)
+            kinds.insert (t.chaosEvent.load());
+        Sample* s = nullptr;
+        while (engine->Retired().Pop (s))
+            Ledger::Release (s, &ledger);
+    }
+    for (size_t i = 0; i < outL.size(); ++i)
+    {
+        finite = finite && std::isfinite (outL[i]) && std::isfinite (outR[i]);
+        peak = std::max ({ peak, std::fabs (outL[i]), std::fabs (outR[i]) });
+    }
+    const auto& t = engine->Telemetry();
+    std::printf ("  60 s at 100 %%: %u glitches (%zu kinds), %u bed changes, peak %.1f dBFS, wear %.2f..%.2f, tune %.2f..%.2f, "
+                 "high %+.1f..%+.1f dB, Nature Change %.1f..%.1f s\n",
+                 t.chaosEvents.load(), kinds.size(), t.bedChanges.load() - changesBefore, GainToDb (peak), wear.lo, wear.hi, tune.lo, tune.hi,
+                 eqHigh.lo, eqHigh.hi, bedInterval.lo, bedInterval.hi);
+    CHECK (finite, "chaos output must stay finite");
+    CHECK (peak < DbToGain (-1.0f), "effects must stay under -1 dBFS (peak %.2f dBFS)", GainToDb (peak));
+    CHECK (gTrappedHeapOps.load() == 0, "chaos touched the heap %d times inside Process()", gTrappedHeapOps.load());
+    CHECK (wear.Span() > 0.3f && tune.Span() > 0.25f && grains.Span() > 0.2f && space.Span() > 0.15f && eqHigh.Span() > 6.0f,
+           "the settings should wander (wear %.2f, tune %.2f, grains %.2f, space %.2f, high %.1f dB)", wear.Span(), tune.Span(),
+           grains.Span(), space.Span(), eqHigh.Span());
+    CHECK (bedInterval.hi < 0.75f * user.bedIntervalSec, "field recordings should move on sooner (up to %.1f s)", bedInterval.hi);
+    CHECK (t.bedChanges.load() - changesBefore >= 6, "field recordings should change often (%u)", t.bedChanges.load() - changesBefore);
+    CHECK (whistleMax == 0.0f, "a layer switched off must stay off (whistles %.2f)", whistleMax);
+    CHECK (t.chaosEvents.load() >= 8 && kinds.size() >= 4, "glitches: %u of %zu kinds", t.chaosEvents.load(), kinds.size());
+    CHECK (activityMax > 0.7f, "activity should flare (max %.2f)", activityMax);
+
+    // Back to 0: everything returns exactly to the user's settings and the modulator goes idle.
+    user.chaosAmount = 0.0f;
+    engine->SetParams (user);
+    const auto rest = ChaosPhrase (20.0f);
+    RunBlocks (*engine, rest, outL, outR, ledger);
+    CHECK (engine->Telemetry().chaos.load() == 0.0f && engine->Telemetry().chaosActivity.load() == 0.0f, "chaos should settle at 0");
+    const EngineParams& live = engine->LiveParams();
+    CHECK (live.wearAmount == user.wearAmount && live.tuneAmount == user.tuneAmount && live.eqHighDb == user.eqHighDb
+               && live.bedIntervalSec == user.bedIntervalSec,
+           "back at 0 the engine must use exactly the user's settings");
+
+    // Never touched: no events, no limiting at ordinary levels.
+    auto still = std::make_unique<OvergrowEngine>();
+    still->SetPoolCapacities (8, 4, 6);
+    still->Init (kRate);
+    LoadChaosGarden (*still, ledger);
+    user.chaosAmount = 0.0f;
+    still->SetParams (user);
+    RunBlocks (*still, ChaosPhrase (20.0f), outL, outR, ledger);
+    CHECK (still->Telemetry().chaosEvents.load() == 0 && still->Telemetry().chaosActivity.load() == 0.0f, "chaos 0 must stay idle");
+    CHECK (still->Telemetry().limiterGain.load() == 1.0f, "the limiter should not touch ordinary levels");
+
+    engine->ReleaseAll (&Ledger::Release, &ledger);
+    still->ReleaseAll (&Ledger::Release, &ledger);
+    CHECK (ledger.alive.empty(), "leaked %zu samples", ledger.alive.size());
+}
+
+//==============================================================================
+// Clicks and pops. In this test world every sound is a smooth sine (the guitar, the
+// one-shots, the calls, the beds), so the wet layer has nothing to say up at 16 kHz: a
+// short burst there is a discontinuity, which the user hears as crackle. The scenarios
+// cover the defaults, everything at max, each layer alone, knobs moving while playing
+// and odd host block sizes.
+namespace clicktest
+{
+Sample* Conditioned (Ledger& ledger, std::vector<float> l, std::vector<float> r, PoolId pool, uint32_t id, float pitchHz,
+                     BedKind kind)
+{
+    ConditionSettings cs;
+    cs.pool = pool;
+    cs.targetSampleRate = kRate;
+    cs.maxSeconds = pool == PoolId::Beds ? 30.0f : 8.0f;
+    const float* ch[2] = { l.data(), r.data() };
+    auto s = ConditionSound (ch, 2, static_cast<int64_t> (l.size()), kRate, cs);
+    if (s == nullptr)
+        return nullptr;
+    s->id = id;
+    s->pool = pool;
+    s->pitchHz = pitchHz;
+    s->kind = kind;
+    ledger.alive.insert (s.get());
+    return s.release();
+}
+
+/** A sine with a 4 ms attack and an exponential fall; `vibrato` makes it a call. */
+Sample* ToneShot (Ledger& ledger, uint32_t id, PoolId pool, float freq, float seconds, float vibrato)
+{
+    const auto n = static_cast<size_t> (seconds * kRate);
+    std::vector<float> l (n), r (n);
+    double phase = 0.0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const float t = static_cast<float> (i) / kRate;
+        const float env = std::min (1.0f, t / 0.004f) * std::exp (-t / (seconds * 0.25f));
+        phase += 2.0 * kPi * freq * (1.0 + vibrato * std::sin (2.0 * kPi * 6.0 * t)) / kRate;
+        l[i] = r[i] = 0.7f * env * static_cast<float> (std::sin (phase));
+    }
+    return Conditioned (ledger, l, r, pool, id, freq, BedKind::Unknown);
+}
+
+/** A slowly breathing stereo chord of sines, as a field recording. */
+Sample* ToneBed (Ledger& ledger, uint32_t id, float f0, float seconds, BedKind kind)
+{
+    const auto n = static_cast<size_t> (seconds * kRate);
+    std::vector<float> l (n), r (n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const float t = static_cast<float> (i) / kRate;
+        const float a = 0.5f + 0.3f * std::sin (2.0f * kPi * 0.37f * t);
+        l[i] = 0.2f * a * (std::sin (2.0f * kPi * f0 * t) + 0.5f * std::sin (2.0f * kPi * f0 * 1.51f * t + 1.0f));
+        r[i] = 0.2f * a * (std::sin (2.0f * kPi * f0 * 1.003f * t + 0.5f) + 0.5f * std::sin (2.0f * kPi * f0 * 2.03f * t));
+    }
+    return Conditioned (ledger, l, r, PoolId::Beds, id, 0.0f, kind);
+}
+
+/** Plucked sines in E minor with 3 ms attacks, a note every 0.2-0.7 s, now and then a pause. */
+std::vector<float> SineGuitar (float seconds)
+{
+    std::vector<float> in (static_cast<size_t> (seconds * kRate), 0.0f);
+    const float notes[] = { 164.81f, 196.0f, 246.94f, 293.66f, 329.63f, 369.99f, 392.0f, 440.0f, 493.88f };
+    uint32_t seed = 12345;
+    auto rnd = [&seed]
+    {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<float> (seed >> 8) / 16777216.0f;
+    };
+    for (float t = 0.3f; t < seconds - 2.0f; t += 0.2f + 0.5f * rnd())
+    {
+        const float f = notes[static_cast<int> (rnd() * 9.0f) % 9];
+        const float amp = 0.15f + 0.3f * rnd();
+        const auto start = static_cast<size_t> (t * kRate);
+        for (size_t i = 0; i < static_cast<size_t> (2.5f * kRate) && start + i < in.size(); ++i)
+        {
+            const float tt = static_cast<float> (i) / kRate;
+            in[start + i] += amp * std::min (1.0f, tt / 0.003f) * std::exp (-tt / 0.6f) * std::sin (2.0f * kPi * f * tt);
+        }
+        if (rnd() < 0.15f)
+            t += 2.0f; // pauses, so layers come and go
+    }
+    return in;
+}
+
+struct HighPass
+{
+    double b0 = 0, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    HighPass (double fc, double q)
+    {
+        const double w = 2.0 * kPi * fc / kRate, c = std::cos (w), alpha = std::sin (w) / (2.0 * q), a0 = 1.0 + alpha;
+        b0 = b2 = (1.0 + c) / 2.0 / a0;
+        b1 = -(1.0 + c) / a0;
+        a1 = -2.0 * c / a0;
+        a2 = (1.0 - alpha) / a0;
+    }
+    double Run (double x)
+    {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+
+struct ClickReport
+{
+    int clicks = 0;      // bursts above the floor
+    float worst = 0.0f;  // loudest burst, whatever its level
+    float wetPeak = 0.0f;
+};
+
+/** 8th-order Butterworth high-pass at 16 kHz (the sines, the resonator modes <= 9 kHz and
+    steady aliasing are far below it), then a click = a 1 ms burst more than 12 x the mean
+    of the 20 ms on each side, above `floor`. Bursts within 50 ms count once. */
+ClickReport FindClicks (const std::vector<float>& left, const std::vector<float>& right, float floor)
+{
+    ClickReport rep;
+    for (int c = 0; c < 2; ++c)
+    {
+        const std::vector<float>& x = c == 0 ? left : right;
+        HighPass hp[4] = { { 16000.0, 0.51 }, { 16000.0, 0.60 }, { 16000.0, 0.90 }, { 16000.0, 2.56 } };
+        std::vector<double> cum (x.size() + 1, 0.0);
+        std::vector<float> h (x.size());
+        for (size_t i = 0; i < x.size(); ++i)
+        {
+            double y = x[i];
+            for (auto& f : hp)
+                y = f.Run (y);
+            h[i] = static_cast<float> (std::fabs (y));
+            cum[i + 1] = cum[i] + h[i];
+            rep.wetPeak = std::max (rep.wetPeak, std::fabs (x[i]));
+        }
+        constexpr size_t w = 48, ctx = 960; // 1 ms, 20 ms
+        size_t lastClick = 0;
+        for (size_t i = ctx + w; i + ctx + w < h.size(); i += w / 2)
+        {
+            float pk = 0.0f;
+            size_t at = i;
+            for (size_t j = i; j < i + w; ++j)
+                if (h[j] > pk)
+                {
+                    pk = h[j];
+                    at = j;
+                }
+            const double around = ((cum[i] - cum[i - ctx]) + (cum[i + w + ctx] - cum[i + w])) / (2.0 * ctx);
+            if (pk / std::max (around, 1.0e-9) <= 12.0)
+                continue;
+            rep.worst = std::max (rep.worst, pk);
+            if (pk > floor && (lastClick == 0 || at - lastClick > 2400))
+            {
+                lastClick = at;
+                ++rep.clicks;
+            }
+        }
+    }
+    return rep;
+}
+
+enum class Sweep { None, AllKnobs, Wear };
+
+ClickReport Run (const EngineParams& params, float seconds, int block, Sweep sweep, float floor)
+{
+    Ledger ledger;
+    auto engine = std::make_unique<OvergrowEngine>();
+    engine->SetPoolCapacities (32, 8, 16);
+    engine->Init (kRate);
+    uint32_t id = 1;
+    auto push = [&engine] (PoolId pool, Sample* s)
+    {
+        if (s != nullptr)
+            engine->Commands().Push ({ EngineCommand::Type::AddSample, pool, s });
+    };
+    for (int i = 0; i < 12; ++i)
+        push (PoolId::OneShots,
+              ToneShot (ledger, id++, PoolId::OneShots, 300.0f * std::pow (1.17f, static_cast<float> (i)), 1.5f, 0.0f));
+    for (int i = 0; i < 10; ++i)
+        push (PoolId::Calls, ToneShot (ledger, id++, PoolId::Calls, 900.0f + 230.0f * static_cast<float> (i),
+                                       2.0f + 0.3f * static_cast<float> (i % 3), 0.02f));
+    const BedKind kinds[] = { BedKind::Air, BedKind::Air, BedKind::Rain, BedKind::Water, BedKind::Water, BedKind::Rain, BedKind::Life };
+    for (int i = 0; i < 7; ++i)
+        push (PoolId::Beds, ToneBed (ledger, id++, 220.0f + 40.0f * static_cast<float> (i), 6.0f + static_cast<float> (i), kinds[i]));
+    engine->SetParams (params);
+
+    const auto in = SineGuitar (seconds);
+    std::vector<float> outL (in.size()), outR (in.size());
+    for (size_t pos = 0; pos < in.size(); pos += static_cast<size_t> (block))
+    {
+        const int n = static_cast<int> (std::min (in.size() - pos, static_cast<size_t> (block)));
+        if (sweep != Sweep::None)
+        {
+            // Knobs moving while playing, at the host's block rate (automation, a hand on a knob).
+            const float t = static_cast<float> (pos) / kRate;
+            auto osc = [t] (float period, float phase) { return 0.5f + 0.5f * std::sin (2.0f * kPi * t / period + phase); };
+            EngineParams p = params;
+            p.wearAmount = osc (1.5f, 1.2f);
+            if (sweep == Sweep::AllKnobs)
+            {
+                p.macro = 0.2f + 0.8f * osc (5.1f, 0.0f);
+                p.bloomAmount = osc (1.3f, 0.3f);
+                p.natureAmount = osc (1.7f, 1.0f);
+                p.wildlifeAmount = osc (2.3f, 2.0f);
+                p.swellAmount = osc (1.1f, 0.5f);
+                p.grainAmount = osc (0.9f, 1.5f);
+                p.tuneAmount = osc (1.9f, 2.5f);
+                p.whistleAmount = osc (2.9f, 0.7f);
+                p.spaceAmount = osc (2.1f, 0.2f);
+                p.guitarSend = osc (3.3f, 0.9f);
+                p.textureGainDb = -12.0f + 12.0f * osc (2.7f, 0.4f);
+                p.eqLowCutHz = 20.0f + 380.0f * osc (1.6f, 0.1f);
+                p.eqLowDb = -12.0f + 24.0f * osc (1.2f, 0.6f);
+                p.eqMidDb = -12.0f + 24.0f * osc (0.8f, 1.1f);
+                p.eqHighDb = -12.0f + 24.0f * osc (1.4f, 2.2f);
+                p.crossfadeSec = 0.5f + 6.0f * osc (4.0f, 0.0f);
+                p.bedIntervalSec = 2.0f + 20.0f * osc (6.0f, 1.0f);
+                p.tuneBody = static_cast<ResonatorBody> (static_cast<int> (t / 3.0f) % 4);
+            }
+            engine->SetParams (p);
+        }
+        engine->Process (in.data() + pos, outL.data() + pos, outR.data() + pos, n);
+        Sample* s = nullptr;
+        while (engine->Retired().Pop (s))
+            Ledger::Release (s, &ledger);
+    }
+    engine->ReleaseAll (&Ledger::Release, &ledger);
+    return FindClicks (outL, outR, floor);
+}
+} // namespace clicktest
+
+void TestNoClicks()
+{
+    std::printf ("Clicks and pops (sine world)\n");
+    using namespace clicktest;
+    constexpr float kFloor = 1.0e-3f; // -60 dBFS: a click must be quieter than this, if it exists at all
+
+    const EngineParams defaults;
+    EngineParams allMax = defaults;
+    allMax.macro = allMax.bloomAmount = allMax.natureAmount = allMax.wildlifeAmount = allMax.swellAmount = 1.0f;
+    allMax.grainAmount = allMax.tuneAmount = allMax.whistleAmount = allMax.wearAmount = allMax.spaceAmount = 1.0f;
+    // Wear adds a steady hiss up there that would hide clicks from the detector: most runs go without it.
+    EngineParams maxNoWear = allMax;
+    maxNoWear.wearAmount = 0.0f;
+    EngineParams defaultNoWear = defaults;
+    defaultNoWear.wearAmount = 0.0f;
+    auto solo = [] (std::initializer_list<float EngineParams::*> fields)
+    {
+        EngineParams p;
+        p.macro = 1.0f;
+        p.bloomAmount = p.natureAmount = p.wildlifeAmount = p.swellAmount = p.grainAmount = 0.0f;
+        p.tuneAmount = p.whistleAmount = p.wearAmount = p.spaceAmount = p.guitarSend = 0.0f;
+        for (auto f : fields)
+            p.*f = 1.0f;
+        return p;
+    };
+    EngineParams chaos = maxNoWear;
+    chaos.chaosAmount = 1.0f;
+
+    struct Case
+    {
+        const char* name;
+        EngineParams p;
+        float seconds;
+        int block;
+        Sweep sweep;
+    };
+    const Case cases[] = {
+        { "default", defaults, 16.0f, 256, Sweep::None },
+        { "default, no wear", defaultNoWear, 16.0f, 256, Sweep::None },
+        { "all max", allMax, 16.0f, 256, Sweep::None },
+        { "all max, no wear", maxNoWear, 16.0f, 256, Sweep::None },
+        { "pad alone", solo ({ &EngineParams::bloomAmount }), 10.0f, 256, Sweep::None },
+        { "nature alone", solo ({ &EngineParams::natureAmount }), 10.0f, 256, Sweep::None },
+        { "wildlife alone", solo ({ &EngineParams::wildlifeAmount }), 10.0f, 256, Sweep::None },
+        { "swells alone", solo ({ &EngineParams::swellAmount }), 10.0f, 256, Sweep::None },
+        { "grains alone", solo ({ &EngineParams::grainAmount }), 10.0f, 256, Sweep::None },
+        { "whistles alone", solo ({ &EngineParams::whistleAmount }), 10.0f, 256, Sweep::None },
+        { "tune (on nature)", solo ({ &EngineParams::natureAmount, &EngineParams::tuneAmount }), 16.0f, 256, Sweep::None },
+        { "wear (on pad)", solo ({ &EngineParams::bloomAmount, &EngineParams::wearAmount }), 10.0f, 256, Sweep::None },
+        { "space (on pad)", solo ({ &EngineParams::bloomAmount, &EngineParams::spaceAmount, &EngineParams::guitarSend }), 10.0f, 256,
+          Sweep::None },
+        { "every knob moving, block 256", maxNoWear, 16.0f, 256, Sweep::AllKnobs },
+        { "every knob moving, block 512", maxNoWear, 16.0f, 512, Sweep::AllKnobs },
+        { "wear knob moving", allMax, 10.0f, 256, Sweep::Wear },
+        { "all max no wear, block 1", maxNoWear, 8.0f, 1, Sweep::None },
+        { "all max no wear, block 17", maxNoWear, 10.0f, 17, Sweep::None },
+        { "all max no wear, block 1024", maxNoWear, 10.0f, 1024, Sweep::None },
+        { "all max no wear, block 4096", maxNoWear, 10.0f, 4096, Sweep::None },
+        { "tune (on nature), block 1", solo ({ &EngineParams::natureAmount, &EngineParams::tuneAmount }), 8.0f, 1, Sweep::None },
+        { "chaos 100 %", chaos, 16.0f, 256, Sweep::None },
+    };
+    for (const auto& c : cases)
+    {
+        const ClickReport r = Run (c.p, c.seconds, c.block, c.sweep, kFloor);
+        std::printf ("  %-30s clicks %d, loudest burst %.0f dB, wet peak %.2f\n", c.name, r.clicks,
+                     20.0 * std::log10 (std::max (1.0e-12, static_cast<double> (r.worst))), static_cast<double> (r.wetPeak));
+        CHECK (r.clicks == 0, "%s: %d clicks above -60 dB (loudest %.4f)", c.name, r.clicks, static_cast<double> (r.worst));
+        CHECK (r.wetPeak <= SafetyLimiter::kCeiling, "%s: wet peak %.3f over the ceiling", c.name, static_cast<double> (r.wetPeak));
+    }
+}
+
 int main()
 {
     TestSpscQueue();
@@ -1800,6 +2316,10 @@ int main()
     TestBedKindsWhileLoading();
     TestEngine();
     TestEngineWhistles();
+    TestSafetyLimiter();
+    TestChaosModulator();
+    TestChaos();
+    TestNoClicks();
 
     std::printf ("\n%d checks, %d failures\n", gChecks, gFailures);
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

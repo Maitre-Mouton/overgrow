@@ -32,13 +32,15 @@ public:
 
 private:
     void drawFlowerKnob (juce::Graphics&, juce::Rectangle<float> bounds, float value, float angle, bool hover);
+    void drawChaosKnob (juce::Graphics&, juce::Rectangle<float> bounds, float value, float startAngle, float endAngle, float angle,
+                        bool hover, int boil);
 };
 
 /**
     Layout:
         header        title, AI sounds, presets
         garden        the animated scene (GardenScene)
-        left card     the big Overgrow flower
+        left card     the big Overgrow flower, and "fuck it up" (a grumpy little storm cloud) under it
         right card    tabs: sound (layers + character) / nature (EQ + field recordings) / feel
         status        key and harmony, what is playing, the AI generator
         footer        help line (whatever the mouse is over), sound folder buttons
@@ -93,12 +95,16 @@ private:
     void chooseFolder();
     void refreshStatus();
     float param (const char* id) const;
+    int showChaosAmount (float chaos); // the hint under "fuck it up"; returns the percentage
 
     OvergrowAudioProcessor& audioProcessor;
     OvergrowLookAndFeel lookAndFeel;
     GardenScene garden;
 
     Knob mainKnob;
+    Knob chaosKnob;              // "Fuck It Up"
+    juce::Label chaosHint;       // "37 % - getting weird"
+    int chaosPercent = -1, chaosTick = 0;
     std::array<Knob, kNumKnobs> knobs;
     std::array<Section, 5> sections;
     int page = 0;
@@ -119,7 +125,7 @@ private:
     void drawSnail (juce::Graphics&, juce::Rectangle<float> area);
     void drawHedgehog (juce::Graphics&, juce::Rectangle<float> area, float awake);
 
-    juce::Rectangle<int> leftCard, rightCard, meterArea, statusArea, snailArea, hedgehogArea;
+    juce::Rectangle<int> leftCard, rightCard, chaosArea, meterArea, statusArea, snailArea, hedgehogArea;
     float hedgehogAwake = 0.0f;
     juce::Image background;      // paper, title, cards, headers: redrawn only on resize, page change or scale change
     float backgroundScale = 0.0f;

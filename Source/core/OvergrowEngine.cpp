@@ -13,6 +13,7 @@ constexpr float kMacroSmoothingSec = 0.03f;
 constexpr float kTransientAttackMs = 0.5f;
 constexpr float kTransientReleaseMs = 20.0f;
 constexpr float kTextureGainSmoothingSec = 0.02f;
+constexpr float kMixSlewPerSec = 100.0f; // mix levels move at most this many units a second (0 -> 1 in 10 ms), whatever the block size
 
 // One-shots: quieter and further back than v1, mostly heard through the space.
 constexpr float kOneShotLevel = 0.4f;
@@ -91,6 +92,10 @@ constexpr float kTuneDirect = 0.7f, kTuneSend = 0.8f;
 constexpr float kWhistleDirect = 0.7f, kWhistleSend = 0.8f;
 constexpr float kCallDirect = 0.6f, kCallSend = 0.35f;
 constexpr float kCallFarDirect = 0.3f, kCallFarSend = 1.0f;
+
+// Pitch and pan scatter of the hits and calls ("Fuck It Up" widens them).
+constexpr float kOneShotPanSpread = 0.5f, kOneShotRateSpread = 0.006f;
+constexpr float kCallPanSpread = 0.9f, kCallRateSpread = 0.01f;
 } // namespace
 
 void OvergrowEngine::SetPoolCapacities (int oneShots, int beds, int calls) noexcept
@@ -119,11 +124,11 @@ void OvergrowEngine::Init (float sampleRate, uint32_t seed)
 
     oneShots_.Init (sampleRate_); // stops voices -> releases references
     oneShots_.SetPaletteSize (kPaletteSize);
-    oneShots_.SetVariation (0.5f, 0.006f);
+    oneShots_.SetVariation (kOneShotPanSpread, kOneShotRateSpread);
 
     calls_.Init (sampleRate_);
     calls_.SetPaletteSize (kCallPaletteSize);
-    calls_.SetVariation (0.9f, 0.01f);
+    calls_.SetVariation (kCallPanSpread, kCallRateSpread);
     callFarLpL_ = callFarLpR_ = Biquad::Lowpass (kCallFarLowpassHz, sampleRate_);
     samplesSinceCall_ = int64_t (1) << 40;
     activity_ = 0.0f;
@@ -161,6 +166,10 @@ void OvergrowEngine::Init (float sampleRate, uint32_t seed)
     callEq_.Init (sampleRate_);
     callFarEq_.Init (sampleRate_);
     wear_.Init (sampleRate_, seed ^ 0x7A9Eu);
+    chaos_.Init (sampleRate_, seed ^ 0xC4A05u);
+    limiter_.Init (sampleRate_);
+    chaosApplied_ = false;
+    live_ = params_;
     tuneCount_ = 0;
     samplesUntilRetune_ = 0;
     tuneMix_ = 0.0f;
@@ -224,6 +233,68 @@ void OvergrowEngine::SetParams (const EngineParams& params) noexcept
     }
 }
 
+void OvergrowEngine::ApplyChaos() noexcept
+{
+    using C = ChaosModulator;
+    const float d = chaos_.Depth();
+    auto lane = [this] (int l) { return chaos_.LaneValue (l); };
+    // A layer the user switched off stays off; the rest is fair game.
+    auto layerAmount = [&] (float user, int l, float span, float bias) { return user > 0.0f ? Clamp01 (user + d * (span * lane (l) + bias)) : 0.0f; };
+    auto character = [&] (float user, int l, float span, float bias) { return Clamp01 (user + d * (span * lane (l) + bias)); };
+
+    live_ = params_;
+    live_.tuneAmount = layerAmount (params_.tuneAmount, C::kTune, 0.5f, 0.1f);
+    live_.grainAmount = layerAmount (params_.grainAmount, C::kGrains, 0.4f, 0.2f);
+    live_.swellAmount = layerAmount (params_.swellAmount, C::kSwells, 0.4f, 0.2f);
+    live_.whistleAmount = layerAmount (params_.whistleAmount, C::kWhistles, 0.5f, 0.0f);
+    live_.bloomAmount = layerAmount (params_.bloomAmount, C::kPad, 0.35f, 0.0f);
+    live_.wildlifeAmount = layerAmount (params_.wildlifeAmount, C::kWildlife, 0.35f, 0.1f);
+    live_.wearAmount = character (params_.wearAmount, C::kWear, 0.45f, 0.35f);
+    live_.spaceAmount = character (params_.spaceAmount, C::kSpace, 0.3f, 0.15f);
+    live_.guitarSend = character (params_.guitarSend, C::kGuitarSend, 0.15f, 0.05f);
+
+    // Nature EQ: the low cut only ever rises (up to 4 octaves); the bands sway. SampleEq glides.
+    live_.eqLowCutHz = Clamp (std::max (params_.eqLowCutHz, SampleEq::kLowCutOffHz) * std::exp2 (4.0f * d * std::max (0.0f, lane (C::kLowCut))),
+                              SampleEq::kLowCutOffHz, 1000.0f);
+    live_.eqLowDb = Clamp (params_.eqLowDb + 7.0f * d * lane (C::kLow), -12.0f, 12.0f);
+    live_.eqMidDb = Clamp (params_.eqMidDb + 7.0f * d * lane (C::kMid), -12.0f, 12.0f);
+    live_.eqHighDb = Clamp (params_.eqHighDb + 8.0f * d * lane (C::kHigh), -12.0f, 12.0f);
+    for (SampleEq* eq : { &oneShotEq_, &bedEq_, &callEq_, &callFarEq_ })
+    {
+        eq->SetLowCut (live_.eqLowCutHz);
+        eq->SetGains (live_.eqLowDb, live_.eqMidDb, live_.eqHighDb);
+    }
+
+    // Field recordings move on sooner, with shorter (never abrupt) crossfades; now and then one is swapped out.
+    live_.bedIntervalSec = params_.bedIntervalSec * std::exp2 (-d * (2.0f + 1.5f * lane (C::kBedPace)));
+    live_.crossfadeSec = std::max (0.5f, params_.crossfadeSec * (1.0f - 0.6f * d));
+    if (chaos_.BedSwapWindow())
+        live_.crossfadeSec = std::min (live_.crossfadeSec, 0.8f);
+    for (BedPlayer* player : { &bed_, &bedB_ })
+    {
+        player->SetChangeIntervalSec (live_.bedIntervalSec);
+        player->SetCrossfadeSec (live_.crossfadeSec);
+    }
+    int swap = 0;
+    if (chaos_.TakeBedSwap (swap))
+        (swap == 0 ? bed_ : bedB_).RequestChange();
+
+    // Hits and calls scatter in pitch (tonal ones stay on the key's notes); reverse swells stretch and shrink.
+    oneShots_.SetVariation (kOneShotPanSpread + 0.4f * d, kOneShotRateSpread + 0.06f * d * (0.5f + 0.5f * lane (C::kHitSpread)));
+    calls_.SetVariation (kCallPanSpread, kCallRateSpread + 0.03f * d);
+    swell_.SetLengthSec (Clamp (kSwellLengthSec * std::exp2 (1.2f * d * lane (C::kReverse)), 0.3f, 2.4f));
+    chaosApplied_ = true;
+}
+
+void OvergrowEngine::RestoreAfterChaos() noexcept
+{
+    SetParams (params_); // EQ, field-recording pace and crossfade back to the user's (the EQ glides there)
+    oneShots_.SetVariation (kOneShotPanSpread, kOneShotRateSpread);
+    calls_.SetVariation (kCallPanSpread, kCallRateSpread);
+    swell_.SetLengthSec (kSwellLengthSec);
+    chaosApplied_ = false;
+}
+
 void OvergrowEngine::Process (const float* input, float* wetL, float* wetR, int numFrames) noexcept
 {
     HandleCommands();
@@ -245,6 +316,14 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
     if (std::fabs (params_.macro - macroSmoothed_) < 1.0e-4f)
         macroSmoothed_ = params_.macro; // settle exactly, so Overgrow = 0 really means "dry"
 
+    // "Fuck It Up": mischief on a copy of the settings (params_ itself is never changed).
+    chaos_.Advance (params_.chaosAmount, numFrames);
+    if (chaos_.Active())
+        ApplyChaos();
+    else if (chaosApplied_)
+        RestoreAfterChaos();
+    const EngineParams& P = chaos_.Active() ? live_ : params_;
+
     const float m = params_.macro;
     const float thresholdDb = params_.thresholdDb;
     const float velocityRange = std::max (kVelocityTopDb - thresholdDb, 6.0f);
@@ -252,8 +331,8 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
     // --- Analysis: envelopes + onsets -> one-shots, swells, ducking ----------------
     const float oneShotChance = MacroMapping::TriggerProbability (m);
     const auto oneShotGap = static_cast<int64_t> (MacroMapping::OneShotMinGapSec (m) * sampleRate_);
-    const float swellChance = Clamp01 (params_.swellAmount) * MacroMapping::SwellProbability (m) * (m > 0.0f ? 1.0f : 0.0f);
-    const auto swellGap = static_cast<int64_t> (kSwellMinGapSec * sampleRate_);
+    const float swellChance = Clamp01 (P.swellAmount) * MacroMapping::SwellProbability (m) * (m > 0.0f ? 1.0f : 0.0f);
+    const auto swellGap = static_cast<int64_t> (kSwellMinGapSec * (1.0f - 0.6f * chaos_.Depth()) * sampleRate_);
     const float natureTarget = kNatureMaxGain * Clamp01 (params_.natureAmount);
     float* duckBus = buses_[kDuck];
 
@@ -345,10 +424,12 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
         const float tau = target > activity_ ? kActivityRiseSec : kActivityFallSec;
         activity_ += (target - activity_) * (1.0f - std::exp (-chunkSec / tau));
 
-        const float wildlife = Clamp01 (params_.wildlifeAmount);
-        const float rate = MacroMapping::CallRate (m) * std::pow (wildlife, 1.2f) * activity_ * (m > 0.0f ? 1.0f : 0.0f);
+        const float wildlife = Clamp01 (P.wildlifeAmount);
+        const float burst = chaos_.CallBurst(); // "Fuck It Up": now and then a flurry of calls
+        const float rate = MacroMapping::CallRate (m) * std::pow (wildlife, 1.2f) * std::max (activity_, 0.7f * burst)
+                         * (1.0f + burst * (4.0f + 6.0f * chaos_.Depth())) * (m > 0.0f ? 1.0f : 0.0f);
         samplesSinceCall_ += numFrames;
-        if (rate > 0.0f && samplesSinceCall_ >= static_cast<int64_t> (kCallMinGapSec * sampleRate_)
+        if (rate > 0.0f && samplesSinceCall_ >= static_cast<int64_t> (kCallMinGapSec * (1.0f - 0.7f * burst) * sampleRate_)
             && rng_.Next01() < rate * chunkSec)
         {
             // Mostly somewhere in the trees, sometimes close by.
@@ -406,8 +487,9 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
     bed_.SetLevel (bedLevel * kBedLayerAGain);
     bedB_.SetGainTarget (open);
     bedB_.SetLevel (bedLevel * kBedLayerBGain);
-    bloom_.SetTarget (Clamp01 (params_.bloomAmount) * MacroMapping::BloomLevel (macroSmoothed_) * open);
-    grains_.SetDensity (Clamp01 (params_.grainAmount) * MacroMapping::GrainDensity (m) * open * (m > 0.0f ? 1.0f : 0.0f));
+    bloom_.SetTarget (Clamp01 (P.bloomAmount) * MacroMapping::BloomLevel (macroSmoothed_) * open);
+    grains_.SetDensity (Clamp01 (P.grainAmount) * MacroMapping::GrainDensity (m) * open
+                        * (1.0f + chaos_.GrainStorm() * (3.0f + 4.0f * chaos_.Depth())) * (m > 0.0f ? 1.0f : 0.0f));
     grains_.SetGain (kGrainGain);
 
     // --- Render the layers ------------------------------------------------------------
@@ -424,8 +506,8 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
     callFarEq_.Process (buses_[kCallFarL], buses_[kCallFarR], numFrames);
     {
         // Wildlife level (Wildlife 0.5 = unity, 1 = +6 dB); distant calls lose their highs.
-        const float callTarget = 2.0f * Clamp01 (params_.wildlifeAmount);
-        const float callStep = (callTarget - callLevel_) / n;
+        const float callTarget = 2.0f * Clamp01 (P.wildlifeAmount);
+        const float callStep = SlewStep (callLevel_, callTarget, numFrames, kMixSlewPerSec, sampleRate_);
         float g = callLevel_;
         for (int i = 0; i < numFrames; ++i)
         {
@@ -435,7 +517,7 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
             buses_[kCallL][i] *= g;
             buses_[kCallR][i] *= g;
         }
-        callLevel_ = callTarget;
+        callLevel_ = g;
     }
     bloom_.Process (input, open, buses_[kBloomL], buses_[kBloomR], numFrames);
     swell_.Process (input, buses_[kSwellL], buses_[kSwellR], numFrames);
@@ -448,7 +530,7 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
     }
 
     // Nature level on the one-shots (the bed's level is set above and ramped by the player).
-    const float natureStep = (natureTarget - natureLevel_) / n;
+    const float natureStep = SlewStep (natureLevel_, natureTarget, numFrames, kMixSlewPerSec, sampleRate_);
     {
         float g = natureLevel_;
         for (int i = 0; i < numFrames; ++i)
@@ -457,22 +539,22 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
             buses_[kOneL][i] *= g;
             buses_[kOneR][i] *= g;
         }
-        natureLevel_ = natureTarget;
+        natureLevel_ = g;
     }
 
     // The one-shots ping the key resonators.
     tuneRes_.Process (buses_[kOneL], buses_[kOneR], buses_[kTuneL], buses_[kTuneR], numFrames);
 
     // The whistled counter-melody.
-    whistle_.SetLevel (2.0f * Clamp01 (params_.whistleAmount) * MacroMapping::WhistleLevel (macroSmoothed_));
+    whistle_.SetLevel (2.0f * Clamp01 (P.whistleAmount) * MacroMapping::WhistleLevel (macroSmoothed_));
     whistle_.Process (buses_[kWhistleL], buses_[kWhistleR], numFrames);
 
-    const float tuneTarget = tuneCount_ > 0 ? Clamp01 (params_.tuneAmount) : 0.0f;
-    const float tuneStep = (tuneTarget - tuneMix_) / n;
+    const float tuneTarget = tuneCount_ > 0 ? Clamp01 (P.tuneAmount) : 0.0f;
+    const float tuneStep = SlewStep (tuneMix_, tuneTarget, numFrames, kMixSlewPerSec, sampleRate_);
 
     // --- Reverb sends ------------------------------------------------------------------
-    const float sendTarget = Clamp01 (params_.guitarSend);
-    const float sendStep = (sendTarget - guitarSend_) / n;
+    const float sendTarget = Clamp01 (P.guitarSend);
+    const float sendStep = SlewStep (guitarSend_, sendTarget, numFrames, kMixSlewPerSec, sampleRate_);
     float tune = tuneMix_;
     for (int i = 0; i < numFrames; ++i)
     {
@@ -492,13 +574,12 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
                           + buses_[kWhistleR][i] * kWhistleSend + buses_[kCallR][i] * kCallSend
                           + buses_[kCallFarR][i] * kCallFarSend + guitar;
     }
-    guitarSend_ = sendTarget;
 
     reverb_.Process (buses_[kSendL], buses_[kSendR], buses_[kRevL], buses_[kRevR], numFrames);
 
     // --- Mix -----------------------------------------------------------------------------
-    const float spaceTarget = MacroMapping::ReverbMix (macroSmoothed_) * 2.0f * Clamp01 (params_.spaceAmount);
-    const float spaceStep = (spaceTarget - spaceMix_) / n;
+    const float spaceTarget = MacroMapping::ReverbMix (macroSmoothed_) * 2.0f * Clamp01 (P.spaceAmount);
+    const float spaceStep = SlewStep (spaceMix_, spaceTarget, numFrames, kMixSlewPerSec, sampleRate_);
     const float wetMaster = MacroMapping::WetMaster (macroSmoothed_);
     const float gainCoeff = OnePoleCoeff (kTextureGainSmoothingSec * 1000.0f, sampleRate_);
 
@@ -531,13 +612,12 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
         wetR[i] = r * master;
     }
 
-    spaceMix_ = spaceTarget;
-    tuneMix_ = tuneTarget;
+    tuneMix_ = tune; // (spaceMix_ moved along in the loop)
 
     // Tape wear on the whole wet layer. At Overgrow = 0 the layer is exact zeros.
     if (wetMaster > 0.0f)
     {
-        wear_.SetAmount (params_.wearAmount);
+        wear_.SetAmount (P.wearAmount);
         wear_.Process (wetL, wetR, numFrames);
         wearIdle_ = false;
     }
@@ -546,6 +626,11 @@ void OvergrowEngine::ProcessChunk (const float* input, float* wetL, float* wetR,
         wear_.Reset();
         wearIdle_ = true;
     }
+
+    // "Fuck It Up" glitches, then the safety limiter: on the effects only, the dry guitar never comes here.
+    if (wetMaster > 0.0f)
+        chaos_.ProcessAudio (wetL, wetR, numFrames);
+    limiter_.Process (wetL, wetR, numFrames);
     if (std::fabs (textureGain_ - textureGainTarget_) < 1.0e-6f)
         textureGain_ = textureGainTarget_;
     if (duckSmoothed_ < 1.0e-6f && duck_ < 1.0e-6f)
@@ -661,6 +746,11 @@ void OvergrowEngine::PublishTelemetry() noexcept
         telemetry_.budgetedReceived[p].store (budgetedReceived_[p], relaxed);
     }
     telemetry_.activeVoices.store (oneShots_.ActiveVoices(), relaxed);
+    telemetry_.chaos.store (chaos_.Depth(), relaxed);
+    telemetry_.chaosActivity.store (chaos_.Activity(), relaxed);
+    telemetry_.chaosEvents.store (chaos_.EventCount(), relaxed);
+    telemetry_.chaosEvent.store (static_cast<int> (chaos_.LastEvent()), relaxed);
+    telemetry_.limiterGain.store (limiter_.TakeMinGain(), relaxed);
 }
 
 void OvergrowEngine::ReleaseAll (ReleaseFn fn, void* context) noexcept

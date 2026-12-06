@@ -17,6 +17,21 @@ constexpr float kMaxHold = 3.5f;    // sample-rate divisor at amount 1 (48 k -> 
 constexpr float kCrushBlend = 0.7f;
 constexpr float kDropoutsPerSec = 0.18f;
 constexpr float kAmountSmoothingSec = 0.05f;
+constexpr float kEngageSec = 0.03f;   // pass-through <-> worn crossfade
+
+// Bit reduction in the mu-law domain: the step is proportional to the level, so the
+// grit rides on loud material and quiet tails stay clean (linear steps turn a fading
+// tail into a sparse train of +/-1 LSB pulses, which is crackle).
+inline float CrushMuLaw (float x, float levels) noexcept
+{
+    constexpr float kMu = 255.0f;
+    constexpr float kLogMu = 5.5451774f; // ln (1 + 255)
+    const float ax = std::min (std::fabs (x), 1.0f);
+    const float c = std::log1p (kMu * ax) / kLogMu;
+    const float q = std::round (c * levels) / levels;
+    const float y = std::expm1 (q * kLogMu) / kMu;
+    return x < 0.0f ? -y : y;
+}
 } // namespace
 
 void TapeWear::Init (float sampleRate, uint32_t seed)
@@ -42,6 +57,7 @@ void TapeWear::Init (float sampleRate, uint32_t seed)
     flutRotCos_ = std::cos (2.0f * kPi * kFlutterHz / sampleRate_);
     flutRotSin_ = std::sin (2.0f * kPi * kFlutterHz / sampleRate_);
     driftCoeff_ = OnePoleCoeff (kDriftSec * 1000.0f, sampleRate_);
+    wornMixStep_ = 1.0f / (kEngageSec * sampleRate_);
 
     Reset();
 }
@@ -56,27 +72,21 @@ void TapeWear::Reset() noexcept
     drift_ = driftTarget_ = 0.0f;
     driftCountdown_ = 0;
     holdPhase_ = 0.0f;
-    heldL_ = heldR_ = 0.0f;
-    toneL_.Reset();
-    toneR_.Reset();
+    heldL_ = heldR_ = prevHeldL_ = prevHeldR_ = 0.0f;
+    ic1L_ = ic2L_ = ic1R_ = ic2R_ = 0.0f;
+    toneG_ = -1.0f;
     dropoutCountdown_ = static_cast<uint32_t> (sampleRate_);
     dropoutAge_ = dropoutLength_ = 0;
     amount_ = target_;
-    toneAmount_ = -1.0f;
     active_ = false;
+    wornMix_ = amount_ > 0.0f ? 1.0f : 0.0f;
 }
 
-void TapeWear::UpdateTone() noexcept
+float TapeWear::ToneG (float amount) const noexcept
 {
     // Worn tape loses top end: 18 kHz at a touch of wear, ~8 kHz at full.
-    const float cutoff = std::min (18000.0f - 10000.0f * amount_, 0.45f * sampleRate_);
-    const Biquad lp = Biquad::Lowpass (cutoff, sampleRate_);
-    toneL_.b0 = toneR_.b0 = lp.b0;
-    toneL_.b1 = toneR_.b1 = lp.b1;
-    toneL_.b2 = toneR_.b2 = lp.b2;
-    toneL_.a1 = toneR_.a1 = lp.a1;
-    toneL_.a2 = toneR_.a2 = lp.a2;
-    toneAmount_ = amount_;
+    const float cutoff = std::min (18000.0f - 10000.0f * amount, 0.45f * sampleRate_);
+    return std::tan (kPi * cutoff / sampleRate_);
 }
 
 void TapeWear::Process (float* left, float* right, int numFrames) noexcept
@@ -84,42 +94,59 @@ void TapeWear::Process (float* left, float* right, int numFrames) noexcept
     if (bufL_.empty())
         return;
 
-    // Block-rate amount smoothing.
+    // Block-rate amount smoothing; inside the block the amount is ramped per sample, because it
+    // sets the depth of the delay modulation: a read position that jumps at each block boundary
+    // (even by a fraction of a sample) is a click.
+    const float aStart = amount_;
     const float k = 1.0f - std::exp (-static_cast<float> (numFrames) / (kAmountSmoothingSec * sampleRate_));
     amount_ += (target_ - amount_) * k;
     if (std::fabs (target_ - amount_) < 1.0e-4f)
         amount_ = target_;
 
     const float a = amount_;
-    if (a > 0.0f && ! active_)
+    const float aStep = (a - aStart) / static_cast<float> (std::max (1, numFrames));
+    float aNow = aStart;
+    const bool wantWorn = a > 0.0f;
+    if (wantWorn && ! active_)
     {
-        // Coming out of pass-through: start the worn path from a clean state.
-        toneL_.Reset();
-        toneR_.Reset();
-        heldL_ = heldR_ = 0.0f;
+        // Coming out of pass-through: start the worn path from a clean state. It is crossfaded
+        // in from the pass-through (wornMix_ starts at 0), so the reset itself is never heard.
+        ic1L_ = ic2L_ = ic1R_ = ic2R_ = 0.0f;
+        toneG_ = -1.0f;
+        heldL_ = heldR_ = prevHeldL_ = prevHeldR_ = 0.0f;
         holdPhase_ = 1.0f;
+        wornMix_ = 0.0f;
     }
-    active_ = a > 0.0f;
-    if (a > 0.0f && std::fabs (a - toneAmount_) > 0.01f)
-        UpdateTone();
+    active_ = wantWorn || wornMix_ > 0.0f;
+    const float gEnd = ToneG (a);
+    const float gStart = toneG_ < 0.0f ? gEnd : toneG_;
+    const float gStep = (gEnd - gStart) / static_cast<float> (std::max (1, numFrames));
+    float g = gStart;
+    toneG_ = active_ ? gEnd : -1.0f;
+    constexpr float kTwoPoleK = 1.41421356f; // 1 / Q, Butterworth
+    const float mixStep = wantWorn ? wornMixStep_ : -wornMixStep_;
 
     const float holdStep = 1.0f / (1.0f + (kMaxHold - 1.0f) * a);
     const float levels = std::exp2 (11.0f - 4.0f * a); // 12 -> 8 bits
-    const float crush = kCrushBlend * a;
 
     for (int i = 0; i < numFrames; ++i)
     {
+        aNow += aStep;
+        const float crush = kCrushBlend * aNow;
         bufL_[write_] = left[i];
         bufR_[write_] = right[i];
         write_ = (write_ + 1) & mask_;
 
         float yl, yr;
 
-        if (a <= 0.0f)
+        // Exact pass-through (delayed).
+        const float dryL = bufL_[(write_ - baseDelay_) & mask_];
+        const float dryR = bufR_[(write_ - baseDelay_) & mask_];
+
+        if (! active_)
         {
-            // Exact pass-through (delayed).
-            yl = bufL_[(write_ - baseDelay_) & mask_];
-            yr = bufR_[(write_ - baseDelay_) & mask_];
+            yl = dryL;
+            yr = dryR;
         }
         else
         {
@@ -138,7 +165,7 @@ void TapeWear::Process (float* left, float* right, int numFrames) noexcept
             }
             drift_ = driftTarget_ + driftCoeff_ * (drift_ - driftTarget_);
 
-            const float mod = a * (wowDepth_ * wowSin_ + flutterDepth_ * flutSin_ + driftDepth_ * drift_);
+            const float mod = aNow * (wowDepth_ * wowSin_ + flutterDepth_ * flutSin_ + driftDepth_ * drift_);
             const float delay = static_cast<float> (baseDelay_) + mod;
             const auto whole = static_cast<uint32_t> (delay);
             const float frac = delay - static_cast<float> (whole);
@@ -152,14 +179,36 @@ void TapeWear::Process (float* left, float* right, int numFrames) noexcept
             if (holdPhase_ >= 1.0f)
             {
                 holdPhase_ -= 1.0f;
-                heldL_ = std::round (yl * levels) / levels;
-                heldR_ = std::round (yr * levels) / levels;
+                prevHeldL_ = heldL_;
+                prevHeldR_ = heldR_;
+                heldL_ = CrushMuLaw (yl, levels);
+                heldR_ = CrushMuLaw (yr, levels);
             }
-            yl += crush * (heldL_ - yl);
-            yr += crush * (heldR_ - yr);
+            const float lofiL = prevHeldL_ + holdPhase_ * (heldL_ - prevHeldL_);
+            const float lofiR = prevHeldR_ + holdPhase_ * (heldR_ - prevHeldR_);
+            yl += crush * (lofiL - yl);
+            yr += crush * (lofiR - yr);
 
-            yl = toneL_.Process (yl);
-            yr = toneR_.Process (yr);
+            g += gStep;
+            const float t1 = 1.0f / (1.0f + g * (g + kTwoPoleK));
+            const float t2 = g * t1;
+            const float t3 = g * t2;
+            {
+                const float v3 = yl - ic2L_;
+                const float v1 = t1 * ic1L_ + t2 * v3;
+                const float v2 = ic2L_ + t2 * ic1L_ + t3 * v3;
+                ic1L_ = 2.0f * v1 - ic1L_;
+                ic2L_ = 2.0f * v2 - ic2L_;
+                yl = v2;
+            }
+            {
+                const float v3 = yr - ic2R_;
+                const float v1 = t1 * ic1R_ + t2 * v3;
+                const float v2 = ic2R_ + t2 * ic1R_ + t3 * v3;
+                ic1R_ = 2.0f * v1 - ic1R_;
+                ic2R_ = 2.0f * v2 - ic2R_;
+                yr = v2;
+            }
 
             // Occasional soft dropouts.
             if (dropoutLength_ > 0)
@@ -177,14 +226,25 @@ void TapeWear::Process (float* left, float* right, int numFrames) noexcept
                 dropoutDepth_ = a * (0.35f + 0.3f * rng_.Next01());
                 dropoutAge_ = 0;
                 ++dropouts_;
-                const float gap = sampleRate_ / (kDropoutsPerSec * a) * (0.5f + rng_.Next01());
+                const float gap = sampleRate_ / (kDropoutsPerSec * std::max (a, 1.0e-3f)) * (0.5f + rng_.Next01());
                 dropoutCountdown_ = static_cast<uint32_t> (std::min (gap, 1.0e9f));
+            }
+
+            // In and out of pass-through as a crossfade.
+            wornMix_ = Clamp01 (wornMix_ + mixStep);
+            if (wornMix_ < 1.0f)
+            {
+                yl = dryL + wornMix_ * (yl - dryL);
+                yr = dryR + wornMix_ * (yr - dryR);
             }
         }
 
         left[i] = yl;
         right[i] = yr;
     }
+
+    if (! wantWorn && wornMix_ <= 0.0f)
+        active_ = false;
 
     // Keep the oscillators on the unit circle.
     float norm = 1.0f / std::sqrt (wowCos_ * wowCos_ + wowSin_ * wowSin_);

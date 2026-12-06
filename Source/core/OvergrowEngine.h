@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BedPlayer.h"
+#include "ChaosModulator.h"
 #include "CounterMelody.h"
 #include "DspMath.h"
 #include "EnvelopeFollower.h"
@@ -52,6 +53,10 @@ struct EngineParams
     float eqLowDb = 0.0f;
     float eqMidDb = 0.0f;
     float eqHighDb = 0.0f;
+
+    // "Fuck It Up": random mischief on top of the settings above (they are never changed), 0..1.
+    // 0 = exactly the sound without it.
+    float chaosAmount = 0.0f;
 };
 
 /** What the single "Overgrow" knob controls. Kept in one place so it is easy to retune. */
@@ -137,6 +142,12 @@ struct EngineTelemetry
     std::atomic<uint32_t> budgetedReceived[kNumPools] {};
     std::atomic<uint32_t> blocks { 0 }; // Process() calls, so a loader can tell the audio is running
     std::atomic<int> activeVoices { 0 };
+    // "Fuck It Up"
+    std::atomic<float> chaos { 0.0f };          // the knob as the engine follows it (smoothed), 0..1
+    std::atomic<float> chaosActivity { 0.0f };  // 0..1: how wild it is right now (flares during glitches)
+    std::atomic<uint32_t> chaosEvents { 0 };    // glitch events so far (bed swaps, call bursts, stutters...)
+    std::atomic<int> chaosEvent { 0 };          // ChaosModulator::Event of the last one
+    std::atomic<float> limiterGain { 1.0f };    // lowest safety-limiter gain in the last block (1 = untouched)
 };
 
 /**
@@ -160,6 +171,10 @@ struct EngineTelemetry
         tonal one-shots and calls are played onto the nearest note of the learned key.
         wet = TapeWear( one-shots + tune + beds + calls + bloom + swells + grains + whistle
                         + SpaceReverb(sends) )
+              -> "Fuck It Up" glitches (stutter, tape stop, filter sweep; idle at 0)
+              -> SafetyLimiter (bit-exact below -1.4 dBFS, never above -1.06 dBFS)
+        "Fuck It Up" also nudges the settings themselves (ChaosModulator), on a
+        copy: the user's EngineParams are never changed.
 
     Process() writes only the wet layer; the host adds it to the untouched dry
     guitar. With the Overgrow knob at 0 the wet layer is exactly zero.
@@ -206,6 +221,10 @@ public:
     RetireQueue& Retired() noexcept { return retired_; }
     const EngineTelemetry& Telemetry() const noexcept { return telemetry_; }
 
+    /** The settings the last chunk actually used: the user's, plus the "Fuck It Up" mischief.
+        Audio thread only (for tests). */
+    const EngineParams& LiveParams() const noexcept { return chaos_.Active() ? live_ : params_; }
+
     /** Shutdown helper (not realtime): stops playback and hands every sample the
         engine owns or has queued to `fn` (pools, retire backlog, pending commands). */
     void ReleaseAll (ReleaseFn fn, void* context) noexcept;
@@ -227,6 +246,8 @@ private:
     void SweepGraveyard() noexcept;
     void RetireWholePool (SamplePool& pool) noexcept;
     void ProcessChunk (const float* input, float* wetL, float* wetR, int numFrames) noexcept;
+    void ApplyChaos() noexcept;        // live_ = params_ + mischief, pushed into the layers
+    void RestoreAfterChaos() noexcept; // back to exactly params_
     void PublishTelemetry() noexcept;
 
     float sampleRate_ = 0.0f;
@@ -256,6 +277,10 @@ private:
     int64_t pitchCountdown_ = 0;
     float pitchVelocity_ = 0.0f;
     TapeWear wear_;
+    ChaosModulator chaos_;     // "Fuck It Up": its own random generator, idle at 0
+    SafetyLimiter limiter_;    // on the effects bus only; bit-exact below -1.4 dBFS
+    EngineParams live_;        // params_ + mischief, while chaos_ is active
+    bool chaosApplied_ = false;
     SpaceReverb reverb_;
     Biquad bedHpL_, bedHpR_;
     Rng rng_;

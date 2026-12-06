@@ -32,6 +32,9 @@ public:
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
+    /** Host bypass (Live's device on/off): the wet layer fades out instead of being cut, and back in. */
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlockBypassed;
 
     //==============================================================================
     juce::AudioProcessorEditor* createEditor() override;
@@ -85,8 +88,13 @@ public:
 
 private:
     void updateEngineParams() noexcept;
+    void render (juce::AudioBuffer<float>& buffer, bool bypassed) noexcept;
 
     juce::AudioProcessorValueTreeState apvts;
+
+    float wetGain = 1.0f;     // 1 = playing, 0 = bypassed; glides between them so bypass never clicks
+    float wetGainStep = 0.0f; // per sample: a full fade takes kBypassFadeSec
+    static constexpr double kBypassFadeSec = 0.03;
 
     overgrow::OvergrowEngine engine;
     std::shared_ptr<overgrow::EmbeddedSoundSource> starterSource;
@@ -119,6 +127,7 @@ private:
     std::atomic<float>* pEqHigh = nullptr;
     std::atomic<float>* pGuitarSpace = nullptr;
     std::atomic<float>* pAiSounds = nullptr;
+    std::atomic<float>* pChaos = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OvergrowAudioProcessor)
 };

@@ -28,7 +28,7 @@ namespace overgrow
 class OneShotPool
 {
 public:
-    static constexpr int kNumVoices = 12; // voice slots (includes room for fading-out voices)
+    static constexpr int kNumVoices = 16; // voice slots (includes room for fading-out voices)
     static constexpr int kMaxActive = 8;  // audible polyphony before stealing
     static constexpr int kMaxPalette = 8;
 

@@ -7,6 +7,9 @@ namespace doodle
 {
 namespace
 {
+float wobbleBoost = 1.0f; // see ScopedWobbleBoost
+int wobbleSeedShift = 0;
+
 float hash (uint32_t n) noexcept
 {
     n = (n << 13) ^ n;
@@ -73,8 +76,22 @@ float noise (float x, int seed) noexcept
     return a + (b - a) * t;
 }
 
+ScopedWobbleBoost::ScopedWobbleBoost (float factor, int seedShift) noexcept : previousFactor (wobbleBoost), previousShift (wobbleSeedShift)
+{
+    wobbleBoost = factor;
+    wobbleSeedShift = seedShift;
+}
+
+ScopedWobbleBoost::~ScopedWobbleBoost() noexcept
+{
+    wobbleBoost = previousFactor;
+    wobbleSeedShift = previousShift;
+}
+
 juce::Path wobble (const juce::Path& path, float amount, int seed, float step)
 {
+    amount *= wobbleBoost;
+    seed += wobbleSeedShift;
     juce::Path out;
     std::vector<juce::Point<float>> points;
     bool closed = false;

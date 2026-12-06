@@ -11,9 +11,13 @@ constexpr float kGlideSec = 0.04f;
 constexpr float kFadeSec = 0.12f;
 constexpr float kOutputTrim = 3.0f; // short pings (clicks, bubbles) ring at roughly half their input peak
 constexpr float kMaxRingRatio = 0.7f; // output never exceeds this fraction of the input envelope
-constexpr float kLimiterAttackMs = 0.5f;
+constexpr float kLimiterAttackMs = 2.0f;
 constexpr float kLimiterReleaseMs = 80.0f;
-constexpr float kMaxModeHz = 9000.0f; // modes above this are left out (and above 0.45 x the rate)
+constexpr float kOutputEnvReleaseMs = 40.0f; // longer than a period of the lowest note: the envelope never follows the wave
+constexpr float kMaxModeHz = 9000.0f; // modes fade out towards this (and stay below 0.45 x the rate)
+constexpr float kTaperOctaves = 0.4f; // ...over this much range below it
+constexpr float kBandNormSlewPerSec = 60.0f; // output level change per band count: at most this fast, whatever the block size
+constexpr float kTaperSlewPerSec = 40.0f;    // mode taper: 0 -> 1 in no less than 25 ms
 
 struct BodyMode
 {
@@ -41,6 +45,7 @@ void KeyResonator::Init (float sampleRate) noexcept
     sampleRate_ = sampleRate > 0.0f ? sampleRate : 48000.0f;
     limiterAttack_ = OnePoleCoeff (kLimiterAttackMs, sampleRate_);
     limiterRelease_ = OnePoleCoeff (kLimiterReleaseMs, sampleRate_);
+    outputEnvRelease_ = OnePoleCoeff (kOutputEnvReleaseMs, sampleRate_);
     SetDecaySec (1.2f);
     Reset();
 }
@@ -53,10 +58,13 @@ void KeyResonator::Reset() noexcept
         std::fill (std::begin (b.imL), std::end (b.imL), 0.0f);
         std::fill (std::begin (b.reR), std::end (b.reR), 0.0f);
         std::fill (std::begin (b.imR), std::end (b.imR), 0.0f);
+        std::fill (std::begin (b.taper), std::end (b.taper), 0.0f);
         b.gain = b.gainTarget = 0.0f;
     }
     activeBands_ = 0;
     inputEnv_ = 0.0f;
+    outputEnv_ = 0.0f;
+    bandNorm_ = -1.0f;
     limiterGain_ = 1.0f;
 }
 
@@ -135,7 +143,12 @@ void KeyResonator::Process (const float* inL, const float* inR, float* outL, flo
     const auto n = static_cast<float> (numFrames);
     const float glide = 1.0f - std::exp (-n / (kGlideSec * sampleRate_));
     const float fade = 1.0f - std::exp (-n / (kFadeSec * sampleRate_));
-    const float bandNorm = kOutputTrim / std::sqrt (static_cast<float> (std::max (1, activeBands_)));
+    // More bands share the output: their level follows the band count, ramped over the block
+    // (a ringing note whose level jumps when a band is added is a click).
+    const float bandNormTarget = kOutputTrim / std::sqrt (static_cast<float> (std::max (1, activeBands_)));
+    const float bandNorm0 = bandNorm_ < 0.0f ? bandNormTarget : bandNorm_;
+    const float bandNormStep = SlewStep (bandNorm0, bandNormTarget, numFrames, kBandNormSlewPerSec, sampleRate_);
+    bandNorm_ = bandNorm0 + bandNormStep * n;
     const float maxModeHz = std::min (kMaxModeHz, 0.45f * sampleRate_);
     constexpr float tiny = 1.0e-9f; // ~-180 dBFS
 
@@ -160,31 +173,41 @@ void KeyResonator::Process (const float* inL, const float* inR, float* outL, flo
         {
             const Mode& m = modes_[k];
             const float modeHz = b.freq * m.ratio;
-            if (modeHz >= maxModeHz)
+
+            // A mode gliding up to the top of the range fades out (and back in) instead of being
+            // cut while it rings: the level ramps across the block, it never jumps.
+            const float taperTarget = modeHz >= maxModeHz ? 0.0f
+                : Clamp01 (std::log2 (maxModeHz / std::max (modeHz, 1.0f)) / kTaperOctaves);
+            const float t0 = b.taper[k];
+            const float tStep = SlewStep (t0, taperTarget, numFrames, kTaperSlewPerSec, sampleRate_);
+            b.taper[k] = t0 + tStep * n;
+            if (t0 <= 0.0f && taperTarget <= 0.0f)
             {
-                b.reL[k] = b.imL[k] = b.reR[k] = b.imR[k] = 0.0f;
+                b.reL[k] = b.imL[k] = b.reR[k] = b.imR[k] = 0.0f; // silent all block: drop the ring
                 continue;
             }
 
-            const float w = 2.0f * kPi * modeHz / sampleRate_;
+            const float w = 2.0f * kPi * std::min (modeHz, 0.45f * sampleRate_) / sampleRate_;
             const float rc = m.radius * std::cos (w);
             const float rs = m.radius * std::sin (w);
-            const float outScale = m.gain * m.makeup * bandNorm;
+            const float outScale = m.gain * m.makeup;
 
             float reL = b.reL[k], imL = b.imL[k], reR = b.reR[k], imR = b.imR[k];
             float g = g0;
+            float tp = t0;
             for (int i = 0; i < numFrames; ++i)
             {
-                const float nreL = rc * reL - rs * imL + inL[i] * m.inputScale;
+                tp += tStep;
+                const float nreL = rc * reL - rs * imL + inL[i] * m.inputScale * tp;
                 imL = rs * reL + rc * imL;
                 reL = nreL;
-                const float nreR = rc * reR - rs * imR + inR[i] * m.inputScale;
+                const float nreR = rc * reR - rs * imR + inR[i] * m.inputScale * tp;
                 imR = rs * reR + rc * imR;
                 reR = nreR;
 
                 g += gStep;
-                outL[i] += imL * g * outScale;
-                outR[i] += imR * g * outScale;
+                outL[i] += imL * g * outScale * tp;
+                outR[i] += imR * g * outScale * tp;
             }
 
             // Rings decay towards denormals: settle them to exact zero.
@@ -195,15 +218,23 @@ void KeyResonator::Process (const float* inL, const float* inR, float* outL, flo
         }
     }
 
-    // Limit the ring to a fraction of how hard the bank was hit.
+    // Limit the ring to a fraction of how hard the bank was hit. Both sides are peak envelopes
+    // (instant rise, slow fall), so the gain moves with the loudness, never inside a cycle of
+    // the wave: riding the waveform itself would distort it (crackle).
+    float norm = bandNorm0;
     for (int i = 0; i < numFrames; ++i)
     {
+        norm += bandNormStep;
+        outL[i] *= norm;
+        outR[i] *= norm;
+
         const float x = std::max (std::fabs (inL[i]), std::fabs (inR[i]));
         inputEnv_ = std::max (x, inputEnv_ * envRelease_);
 
         const float y = std::max (std::fabs (outL[i]), std::fabs (outR[i]));
+        outputEnv_ = std::max (y, outputEnv_ * outputEnvRelease_);
         const float allowed = kMaxRingRatio * inputEnv_;
-        const float target = y > allowed ? (y > 0.0f ? allowed / y : 0.0f) : 1.0f;
+        const float target = outputEnv_ > allowed ? (outputEnv_ > 0.0f ? allowed / outputEnv_ : 0.0f) : 1.0f;
         const float coeff = target < limiterGain_ ? limiterAttack_ : limiterRelease_;
         limiterGain_ = target + coeff * (limiterGain_ - target);
 
@@ -212,6 +243,8 @@ void KeyResonator::Process (const float* inL, const float* inR, float* outL, flo
     }
     if (inputEnv_ < 1.0e-12f)
         inputEnv_ = 0.0f;
+    if (outputEnv_ < 1.0e-12f)
+        outputEnv_ = 0.0f;
 }
 
 } // namespace overgrow

@@ -23,6 +23,10 @@
         Wear       the picture yellows and trembles like an old film
         Reverb     mist settles in the valley
         key        day in a major key, dusk in a minor one
+        Fuck It Up the lines boil faster and wobble more, the picture shakes and
+                   changes colour, a storm cloud rolls in; each glitch strikes
+                   lightning (or bursts birds, sparks, or makes the picture sag),
+                   and at the top the sun spins itself dizzy
 
     The editor feeds it a snapshot ~30 times a second (advance()).
 */
@@ -43,6 +47,10 @@ public:
         int whistleNote = -1;
         int keyRoot = -1;
         bool minor = false;
+        float chaos = 0.0f;          // the "Fuck It Up" knob, 0..1
+        float chaosActivity = 0.0f;  // how much mischief the engine is up to right now, 0..1 (glows on each glitch)
+        uint32_t chaosEvents = 0;    // glitches so far
+        int chaosEvent = 0;          // the last one (overgrow::ChaosModulator::Event)
     };
 
     GardenScene();
@@ -80,11 +88,14 @@ private:
     float sceneW() const { return sceneArea().getWidth(); }
     float sceneH() const { return sceneArea().getHeight(); }
     juce::Point<float> tremble() const;
+    juce::Point<float> jolt() const; // Fuck It Up: the whole picture shakes, every frame
 
     void renderLand (int variant);
     void renderBackdrop (float scale);
     void drawScenery (juce::Graphics&); // sky, land, mist, grass, flowers, vines: redrawn with each "boil" (~8x a second)
     void drawMovers (juce::Graphics&);  // rain, ripples, birds, notes, bubbles, fireflies, bees, wind: every frame
+    void drawMischief (juce::Graphics&, juce::Rectangle<float> area); // Fuck It Up: colour wash and sag (in the backdrop)
+    void drawBolt (juce::Graphics&);    // Fuck It Up: lightning from the storm cloud
     void spawnSinger (float pan, float distance);
     void addNote (float x, float y, juce::Colour colour);
     void addRing (float x, float y, float size);
@@ -107,6 +118,19 @@ private:
     float whistleSing = 0.0f;
     float grainFlash = 0.0f;
     uint32_t lastCalls = 0, lastTriggers = 0, lastSwells = 0, lastGrains = 0, lastMoves = 0, lastOnsets = 0;
+
+    // Fuck It Up
+    float mischief = 0.0f;    // smoothed chaos, 0..1: everything below is still while it is 0
+    float spinExtra = 0.0f;   // the sun's extra spin
+    float washHue = 0.0f;     // the colour wash drifting round the hues
+    float flash = 0.0f;       // lightning, 1 -> 0
+    float sweepGlow = 0.0f;   // a filter sweep tints the picture
+    float stutter = 0.0f;     // a stutter makes the picture judder
+    float droop = 0.0f, droopClock = 0.0f; // a tape stop makes the picture sag
+    float boltX = 0.6f;       // where the lightning strikes (fraction of the width)
+    int boltSeed = 0;
+    bool boltVisible = false;
+    uint32_t lastChaosEvents = 0;
     bool primed = false;
 
     std::array<Drop, 140> drops;

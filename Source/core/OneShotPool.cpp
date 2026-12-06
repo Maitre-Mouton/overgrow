@@ -162,18 +162,21 @@ bool OneShotPool::Trigger (float gain, Rng& rng, float distance) noexcept
         }
     }
 
-    if (active >= kMaxActive && oldestActive != nullptr)
-        oldestActive->fadeStep = -stealFadeStep_;
-
     if (freeVoice == nullptr)
     {
-        // Every slot busy: hard-reuse the voice that is closest to silence.
-        Voice* victim = quietestFading != nullptr ? quietestFading : oldestActive;
-        if (victim == nullptr)
+        // Every slot busy. Cutting a voice that still sounds is a click, so only a voice whose
+        // steal fade is all but over (< -60 dB) is reused; otherwise this trigger is skipped
+        // (one hit fewer in a dense burst is inaudible, a cut is not).
+        constexpr float kSilentEnough = 1.0e-3f;
+        if (quietestFading == nullptr || quietestFading->fade > kSilentEnough)
             return false;
-        EndVoice (*victim);
-        freeVoice = victim;
+        EndVoice (*quietestFading);
+        freeVoice = quietestFading;
     }
+
+    // Over the polyphony: the oldest voice makes room with a quick fade (never a cut).
+    if (active >= kMaxActive && oldestActive != nullptr)
+        oldestActive->fadeStep = -stealFadeStep_;
 
     StartVoice (*freeVoice, sample, gain, distance, rng);
     last_ = sample;
