@@ -304,7 +304,7 @@ class StableAudioBackend:
 
         self.torch = torch
         self.device = "mps" if torch.backends.mps.is_available() else "cpu"
-        torch.set_num_threads(max(1, (os.cpu_count() or 4) // 2))
+        torch.set_num_threads(2)  # leave most cores to the DAW
         t0 = time.time()
         model, config = get_pretrained_model(MODEL_ID)
         self.model = model.to(self.device).eval()
@@ -847,7 +847,7 @@ def main():
                 return 0
             time.sleep(0.1)
     try:
-        os.nice(10)  # stay out of the way of the audio
+        os.nice(19)  # lowest priority: never compete with the audio
     except OSError:
         pass
 
